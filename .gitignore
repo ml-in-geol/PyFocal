@@ -1,0 +1,53 @@
+# macOS and editors
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# Python environments and packaging
+.condaenv/
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.eggs/
+
+# Test, type-checker, coverage, and plotting caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.cache/
+.mplcache/
+.runtime_tmp/
+
+# PyFocal runtime products and local projects
+pyfocal_runs/
+output/
+tmp/
+*.log
+
+# Downloaded waveform and station products
+*.mseed
+*.miniseed
+*.seed
+*.sac
+*.SAC
+
+# Large local Green's-function databases and numerical data stores
+models/instaseis/
+*.nc
+*.nc4
+*.h5
+*.hdf5
+*.zarr/
+
+# Locally compiled extensions
+*.so
+*.dylib
