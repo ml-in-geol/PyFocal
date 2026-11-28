@@ -22,9 +22,16 @@ launch the GUI from that environment.
 ```bash
 python -m venv .venv
 source .venv/bin/activate
+# Ubuntu with Python 3.10 only (requires gfortran): bash scripts/install_instaseis_py310_linux.sh
 python -m pip install ".[seismic,maps]"
 pyfocal
 ```
+
+On Ubuntu with Python 3.10, install GNU Fortran (`sudo apt install gfortran`)
+and run `bash scripts/install_instaseis_py310_linux.sh` in the activated
+environment before installing the seismic extra. The last Instaseis release
+for Python 3.10 needs a Fortran module built before pip can compile it.
+Python 3.11 and newer can install Instaseis from a wheel.
 
 On Windows PowerShell, activate with `.\.venv\Scripts\Activate.ps1`.
 To check Tk, run `python -m tkinter` on a machine with a graphical display.

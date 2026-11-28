@@ -1272,7 +1272,9 @@ class GridSearchTests(unittest.TestCase):
 
         self.assertEqual(count, len(observed))
         self.assertAlmostEqual(float(moments[0]), scale, delta=scale * 1.0e-12)
-        self.assertLess(float(residuals[0]), energy * 1.0e-20)
+        # The expanded residual subtracts dot products of order data energy.
+        roundoff = count * np.finfo(float).eps
+        self.assertLessEqual(abs(float(residuals[0])) / energy, roundoff)
         self.assertGreater(float(residuals[1]), energy * 1.0e-3)
 
     def test_amplitude_spectrum_preparation_is_insensitive_to_time_shift(self) -> None:
