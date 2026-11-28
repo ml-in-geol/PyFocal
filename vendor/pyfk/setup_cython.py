@@ -43,7 +43,7 @@ def build(setup_kwargs):
     # * cysignals
     def get_include_cysignals():
         import cysignals
-        return os.path.join(os.path.dirname(cysignals.__file__), 'include')
+        return os.path.dirname(cysignals.__file__)
     mpi_include_dirs.append(get_include_cysignals())
 
     # * only for debug purpose
@@ -74,7 +74,7 @@ def build(setup_kwargs):
     # * update setup
     setup_kwargs.update(
         dict(
-            ext_modules=cythonize(extensions, language_level=3,
+            ext_modules=cythonize(extensions, language_level=3, build_dir='build/cython',
                                   annotate=False, compile_time_env=compile_time_env),
             zip_safe=False
         )

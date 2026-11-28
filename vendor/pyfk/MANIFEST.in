@@ -1,0 +1,5 @@
+# The sdist must be able to rebuild both Cython extensions from source.
+global-exclude *
+include LICENSE MANIFEST.in README.rst PYFOCAL_COMPAT.md pyproject.toml setup.py setup_cython.py
+recursive-include pyfk *.py *.pyx *.pxd
+prune pyfk/tests

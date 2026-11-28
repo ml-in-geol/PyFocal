@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -60,14 +61,14 @@ class PathModelTests(unittest.TestCase):
                 + "\n",
                 encoding="ascii",
             )
-            provider = Crust1PathModelProvider(
-                root,
-                continuation,
-                root / "cache",
-                sample_step_km=120.0,
-                mantle_splice_depth_km=60.0,
-            )
-            provider.dataset = _FakeCrust1Dataset()
+            with patch("pyfocal.services.path_models.Crust1Dataset", return_value=_FakeCrust1Dataset()):
+                provider = Crust1PathModelProvider(
+                    root,
+                    continuation,
+                    root / "cache",
+                    sample_step_km=120.0,
+                    mantle_splice_depth_km=60.0,
+                )
 
             first = provider.model_for_path(
                 source_latitude=0.0,
@@ -98,6 +99,23 @@ class PathModelTests(unittest.TestCase):
             self.assertTrue(np.any(np.isclose(model[:, 0], 35.5)))
             self.assertTrue(np.any(np.isclose(model[:, 0], 60.0)))
             self.assertTrue(np.any(np.isclose(model[:, 0], 80.0)))
+
+
+def test_path_cache_publishes_only_complete_files(tmp_path, monkeypatch):
+    from pyfocal.services.path_models import _atomic_write_text
+    destination = tmp_path/'model.nd'
+    destination.write_text('old complete file')
+    original = Path.replace
+
+    def replace(source, target):
+        assert target.read_text() == 'old complete file'
+        assert source.read_text() == 'new complete file'
+        return original(source, target)
+
+    monkeypatch.setattr(Path, 'replace', replace)
+    _atomic_write_text(destination, 'new complete file', encoding='ascii')
+    assert destination.read_text() == 'new complete file'
+    assert list(tmp_path.iterdir()) == [destination]
 
 
 if __name__ == "__main__":

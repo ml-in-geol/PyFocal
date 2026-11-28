@@ -8,47 +8,36 @@ import json
 from datetime import datetime
 from pathlib import Path
 
-from obspy import read
-
+from pyfocal.gui.defaults import discover_gui_path_defaults
 from pyfocal.models import InversionRequest, SeismicEvent
-from pyfocal.paths import default_runs_root
 from pyfocal.services.inversion import InversionEngine
 from pyfocal.services.project import save_project_for_inversion
 
 
 SLU_REFERENCE_SDR = (295.0, 76.0, 14.0)
-REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_EVENT_ROOT = (
-    default_runs_root(REPOSITORY_ROOT)
-    / "events"
-    / "20080418T093659_nm606657"
-)
 
 
 def parse_args() -> argparse.Namespace:
+    defaults = discover_gui_path_defaults()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--event-root",
         type=Path,
-        default=DEFAULT_EVENT_ROOT,
+        default=defaults.runs_root / "events" / "20080418T093659_nm606657",
     )
     parser.add_argument(
         "--pyfk-model",
         type=Path,
-        default=REPOSITORY_ROOT
-        / "models"
-        / "velocity"
-        / "crust1_cus_mean.nd",
+        default=defaults.pyfk_model,
+        required=defaults.pyfk_model is None,
+        help="PyFK continuation model (default: PYFOCAL_PYFK_MODEL or the bundled CUS profile).",
     )
     parser.add_argument(
         "--crust1-data",
         type=Path,
-        default=Path.home()
-        / "Tools"
-        / "AxiSEM3D"
-        / "examples"
-        / "02_3d_crust_S362ANI_regional"
-        / "crust1.0_raw_data",
+        default=defaults.crust1_directory,
+        required=defaults.crust1_directory is None,
+        help="Directory containing the four CRUST1.0 grids (default: PYFOCAL_CRUST1_DATA or a discovered grid).",
     )
     parser.add_argument(
         "--output-name",
@@ -86,6 +75,8 @@ def parse_args() -> argparse.Namespace:
 
 
 def complete_rtz_stations(processed_directory: Path) -> list[str]:
+    from obspy import read
+
     components: dict[str, set[str]] = {}
     for filename in processed_directory.glob("*.sac"):
         trace = read(str(filename), headonly=True)[0]

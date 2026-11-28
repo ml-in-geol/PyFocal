@@ -4,7 +4,7 @@ import json
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from pyfocal.utils import normalize_waveform_unit, read_event_metadata
@@ -34,7 +34,7 @@ def _portable_path(path: Path | None, parent: Path) -> str | None:
         return None
     resolved = path.expanduser().resolve()
     try:
-        return os.path.relpath(resolved, parent)
+        return Path(os.path.relpath(resolved, parent)).as_posix()
     except ValueError:
         return str(resolved)
 
@@ -43,9 +43,17 @@ def _resolve_path(value: Any, parent: Path, label: str) -> Path:
     if not isinstance(value, str) or not value.strip():
         raise ProjectError(f"Project manifest has no {label} path.")
     path = Path(value).expanduser()
-    if not path.is_absolute():
-        path = parent / path
-    return path.resolve()
+    if path.is_absolute():
+        return path.resolve()
+    native = parent / path
+    if os.name != "nt" and "\\" in value and not native.exists():
+        # Schema-v1 files saved on Windows used native path separators.
+        # An existing POSIX path can itself have a literal backslash.
+        windows = PureWindowsPath(value)
+        if windows.anchor:
+            raise ProjectError(f"Project {label} uses a Windows-specific path: {value}")
+        return parent.joinpath(*windows.parts).resolve()
+    return native.resolve()
 
 
 def save_project(
@@ -183,7 +191,12 @@ def load_project(path: Path) -> PyFocalProject:
             }
         )
     )
-    units = normalize_waveform_unit(selection.get("waveform_units", "DISP"))
+    raw_units = selection.get("waveform_units", "DISP")
+    if not isinstance(raw_units, str) or raw_units.strip().upper() not in {
+        "DISP", "DISPLACEMENT", "VEL", "VELOCITY", "ACC", "ACCELERATION",
+    }:
+        raise ProjectError("Project waveform_units must identify DISP, VEL, or ACC units.")
+    units = normalize_waveform_unit(raw_units)
     return PyFocalProject(
         path=path,
         event_root=event_root,

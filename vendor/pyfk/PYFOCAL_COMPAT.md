@@ -19,18 +19,35 @@ complex result. This preserves the original real-valued calculation.
 Extension source paths in `setup_cython.py` are made relative because current
 setuptools rejects absolute paths in editable wheels.
 
-Install into PyFocal's conda environment with:
+Install from the PyFocal repository root into an active Python environment
+with a C compiler available.
 
 ```bash
-mamba install -p .condaenv -c conda-forge cython cysignals
-.condaenv/bin/python -m pip install --no-build-isolation -e vendor/pyfk
+python -m pip install ./vendor/pyfk
 ```
 
-Run PyFK's CPU tests after changes:
+Pip compiles the CPU extensions in an isolated build environment. The source
+distribution includes the Cython inputs needed to rebuild them.
+
+To run the CPU regression tests against the checkout, use an editable install
+so the test suite can import the compiled extensions beside the source.
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 .condaenv/bin/python -m pytest \
-  vendor/pyfk/pyfk/tests --ignore=vendor/pyfk/pyfk/tests/gf/test_gf_mpi.py -q
+python -m pip install pytest -e ./vendor/pyfk
+python -m pytest --import-mode=importlib vendor/pyfk/pyfk/tests --ignore=vendor/pyfk/pyfk/tests/gf/test_gf_mpi.py -q
 ```
 
-MPI is intentionally disabled in this local build.
+## Critical-Slowness Safety (2026-10-20)
+
+The EUS-DGR shallow-layer tests exposed NaN first-arrival times when squaring
+a critical ray slowness rounded a few ulps above `1/v**2`. `travel()` now clips
+only negative radicands within relative `1e-14` of zero, and skips zero-length
+segments. The ray-distance derivative skips zero-length segments and returns
+its negative-infinite critical limit instead of dividing by zero. Nontrivial
+negative radicands remain invalid. This does not alter the Earth model,
+observations, polarity signs, or the analytic ray equations.
+
+Rebuild the editable extension after updating the Cython source. New EUS
+experiments use fresh numerical GF caches; the initial diagnostic run is not
+a completed inversion result. Analytic homogeneous/head-wave tests and a
+formerly failing EUS-like layered model cover the fix.

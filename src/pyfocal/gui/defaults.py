@@ -47,11 +47,11 @@ def _default_instaseis_database() -> Path | None:
     candidates = [Path(configured)] if configured else []
     candidates.extend(
         [
+            default_cache_root() / "instaseis",
             Path.home()
             / "Documents"
             / "instaseis_databases"
             / "cus_mean_1d_2s_database",
-            Path.home() / ".cache" / "pyfocal" / "instaseis",
         ]
     )
     return _first_directory(candidates)

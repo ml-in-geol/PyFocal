@@ -11,21 +11,24 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 import urllib.request
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from pyfocal.paths import default_runs_root
 from pyfocal.services.polarity import PolarityObservation, grid_search_polarities
 from pyfocal.utils.project_layout import read_event_metadata
 
 
-EVENT_ROOT = Path(
-    "pyfocal_runs/events/20141008T113828_gamma20141008a"
+EVENT_ROOT = default_runs_root() / "events" / "20141008T113828_gamma20141008a"
+EQNET_ROOT = (
+    Path(os.environ["PYFOCAL_EQNET_ROOT"]).expanduser()
+    if os.environ.get("PYFOCAL_EQNET_ROOT") else None
 )
-EQNET_ROOT = Path("/Users/rossrm/Tools/EQNet")
-EQNET_PYTHON = Path("/Users/rossrm/anaconda3/envs/seisbench/bin/python")
+EQNET_PYTHON = Path(os.environ.get("PYFOCAL_EQNET_PYTHON") or sys.executable).expanduser()
 CHECKPOINT_URL = (
     "https://github.com/AI4EPS/models/releases/download/"
     "PhaseNet-Plus-v1/model_99.pth"
@@ -150,6 +153,16 @@ def stage_eqnet_inputs(
         except Exception:
             pass
 
+        sensitivity_value = None
+        response_sign_corrected = False
+        try:
+            sensitivity_value = float(inventory.get_response(vertical.id, origin).instrument_sensitivity.value)
+            if math.isfinite(sensitivity_value) and sensitivity_value < 0.0:
+                vertical.data = -vertical.data.astype("float64")
+                response_sign_corrected = True
+        except Exception:
+            pass
+
         filename = (
             f"{network}.{station}.{_location_text(location)}.{family}.mseed"
         )
@@ -171,6 +184,8 @@ def stage_eqnet_inputs(
             "elevation_m": float(coordinates.get("elevation", 0.0)),
             "vertical_dip_deg": orientation_dip,
             "vertical_sign_flipped_to_positive_up": orientation_corrected,
+            "vertical_response_sensitivity": sensitivity_value,
+            "vertical_response_sign_flipped": response_sign_corrected,
         }
         manifest.append(item)
         input_paths.append(path.resolve())
@@ -203,17 +218,29 @@ def _sha256(path: Path) -> str:
 def ensure_checkpoint(path: Path) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.is_file():
-        temporary = path.with_suffix(".download")
         print(f"Downloading official PhaseNet+ checkpoint to {path}")
-        urllib.request.urlretrieve(CHECKPOINT_URL, temporary)
-        temporary.replace(path)
+        with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".download", delete=False) as handle:
+            temporary = Path(handle.name)
+        try:
+            urllib.request.urlretrieve(CHECKPOINT_URL, temporary)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
     return _sha256(path)
+
+
+def pick_checkpoint_sha256(picks_path: Path) -> str | None:
+    """Return the checkpoint digest recorded when these picks were generated."""
+    metadata = picks_path.with_suffix(".metadata.json")
+    if metadata.is_file():
+        return json.loads(metadata.read_text(encoding="utf-8")).get("checkpoint_sha256")
+    return None
 
 
 def run_eqnet(
     *,
     eqnet_python: Path,
-    eqnet_root: Path,
+    eqnet_root: Path | None,
     checkpoint: Path,
     data_list: Path,
     output: Path,
@@ -226,21 +253,18 @@ def run_eqnet(
         return
     if not eqnet_python.is_file():
         raise RuntimeError(f"EQNet Python executable not found: {eqnet_python}")
+    if not checkpoint.is_file():
+        ensure_checkpoint(checkpoint)
     adapter = Path(__file__).with_name("eqnet_phaseplus_predict.py")
     runtime_dir = output.parent / "runtime"
     runtime_dir.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env["TMPDIR"] = str(runtime_dir)
     env["MPLCONFIGDIR"] = str(runtime_dir / "matplotlib")
-    env["PYTHONPATH"] = os.pathsep.join(
-        [str(eqnet_root), env.get("PYTHONPATH", "")]
-    ).rstrip(os.pathsep)
     (runtime_dir / "matplotlib").mkdir(parents=True, exist_ok=True)
     command = [
         str(eqnet_python),
         str(adapter),
-        "--eqnet-root",
-        str(eqnet_root),
         "--checkpoint",
         str(checkpoint),
         "--data-list",
@@ -254,6 +278,8 @@ def run_eqnet(
         "--min-phase-probability",
         "0.1",
     ]
+    if eqnet_root is not None:
+        command.extend(["--eqnet-root", str(eqnet_root.expanduser().resolve())])
     subprocess.run(command, check=True, env=env)
 
 
@@ -275,7 +301,9 @@ def _first_p_arrival(model, depth_km: float, distance_deg: float):
         if str(arrival.name).upper().startswith("P")
         or str(arrival.name).lower() == "p"
     ]
-    return min(p_arrivals or arrivals, key=lambda arrival: float(arrival.time))
+    if not p_arrivals:
+        raise RuntimeError("TauP returned no P arrival for this source-receiver geometry.")
+    return min(p_arrivals, key=lambda arrival: float(arrival.time))
 
 
 def _trace_snr(path: Path, pick_time, highpass_hz: float = 1.0) -> float | None:
@@ -314,7 +342,8 @@ def _trace_snr(path: Path, pick_time, highpass_hz: float = 1.0) -> float | None:
     signal_rms = float(np.sqrt(np.mean(np.asarray(signal.data, dtype=float) ** 2)))
     if not math.isfinite(noise_rms) or noise_rms <= 0.0:
         return None
-    return signal_rms / noise_rms
+    snr = signal_rms / noise_rms
+    return snr if math.isfinite(snr) else None
 
 
 def select_polarities(
@@ -356,7 +385,20 @@ def select_polarities(
         )
         distance_km = float(distance_m) / 1000.0
         distance_deg = float(kilometers2degrees(distance_km))
-        arrival = _first_p_arrival(model, event.depth_km, distance_deg)
+        row: dict[str, Any] = {
+            **station,
+            "distance_km": distance_km,
+            "distance_deg": distance_deg,
+            "azimuth_deg": float(azimuth_deg),
+            "accepted": False,
+            "rejection_reason": "no EQNet P pick",
+        }
+        try:
+            arrival = _first_p_arrival(model, event.depth_km, distance_deg)
+        except (RuntimeError, ValueError) as exc:
+            row["rejection_reason"] = str(exc)
+            qc_rows.append(row)
+            continue
         predicted = origin + float(arrival.time)
         candidates = []
         for pick in p_by_station.get(str(station["eqnet_station_id"]), []):
@@ -366,6 +408,10 @@ def select_polarities(
                 phase_probability = float(pick["phase_score"])
                 polarity_score = float(pick["phase_polarity"])
             except (KeyError, TypeError, ValueError):
+                continue
+            if not all(math.isfinite(value) for value in (residual, phase_probability, polarity_score)):
+                continue
+            if not 0.0 <= phase_probability <= 1.0 or not -1.0 <= polarity_score <= 1.0:
                 continue
             candidates.append(
                 (
@@ -377,21 +423,22 @@ def select_polarities(
                     polarity_score,
                 )
             )
-        row: dict[str, Any] = {
-            **station,
-            "distance_km": distance_km,
-            "distance_deg": distance_deg,
-            "azimuth_deg": float(azimuth_deg),
+        row.update({
             "taup_phase": str(arrival.name),
             "taup_travel_time_s": float(arrival.time),
             "takeoff_angle_deg": float(arrival.takeoff_angle),
             "predicted_p_time_utc": str(predicted),
-            "accepted": False,
-            "rejection_reason": "no EQNet P pick",
-        }
+        })
         if not candidates:
             qc_rows.append(row)
             continue
+        eligible = [
+            candidate for candidate in candidates
+            if candidate[0] <= maximum_pick_residual_s
+            and candidate[4] >= minimum_phase_probability
+            and abs(candidate[5]) >= minimum_polarity_confidence
+            and candidate[5] != 0.0
+        ]
         (
             _,
             _,
@@ -399,7 +446,7 @@ def select_polarities(
             residual,
             phase_probability,
             polarity_score,
-        ) = min(candidates)
+        ) = min(eligible or candidates)
         snr = _trace_snr(Path(station["input_file"]), pick_time)
         row.update(
             {
@@ -407,7 +454,7 @@ def select_polarities(
                 "pick_residual_s": residual,
                 "phase_probability": phase_probability,
                 "polarity_score": polarity_score,
-                "polarity": "U" if polarity_score >= 0.0 else "D",
+                "polarity": "?" if polarity_score == 0.0 else ("U" if polarity_score > 0.0 else "D"),
                 "polarity_confidence": abs(polarity_score),
                 "snr": snr,
             }
@@ -417,9 +464,9 @@ def select_polarities(
             reasons.append("pick outside TauP residual tolerance")
         if phase_probability < minimum_phase_probability:
             reasons.append("low P probability")
-        if abs(polarity_score) < minimum_polarity_confidence:
+        if polarity_score == 0.0 or abs(polarity_score) < minimum_polarity_confidence:
             reasons.append("low polarity confidence")
-        if snr is None or snr < minimum_snr:
+        if snr is None or not math.isfinite(snr) or snr < minimum_snr:
             reasons.append("low onset SNR")
         if reasons:
             row["rejection_reason"] = "; ".join(reasons)
@@ -503,7 +550,7 @@ def plot_pick_qc(qc_rows: list[dict[str, Any]], output: Path) -> None:
         scale = float(np.max(np.abs(data))) if len(data) else 0.0
         if scale > 0.0:
             data = data / scale
-        time_s = np.arange(len(data), dtype=float) * float(trace.stats.delta) - 1.5
+        time_s = trace.times() + float(trace.stats.starttime - pick_time)
         axis.plot(time_s, data, color="black", linewidth=0.65)
         axis.axvline(0.0, color="C0", linewidth=0.8)
         axis.axvline(
@@ -520,11 +567,12 @@ def plot_pick_qc(qc_rows: list[dict[str, Any]], output: Path) -> None:
             fontsize=8.5,
             color=status_color,
         )
+        snr_text = f"{float(row['snr']):.1f}" if row.get("snr") is not None else "n/a"
         axis.text(
             0.98,
             0.93,
             f"P={float(row['phase_probability']):.2f}  "
-            f"SNR={float(row['snr']):.1f}\n"
+            f"SNR={snr_text}\n"
             f"dt={float(row['pick_residual_s']):+.2f} s",
             transform=axis.transAxes,
             ha="right",
@@ -650,8 +698,14 @@ def plot_solution(result: dict[str, Any], output: Path, event_label: str) -> Non
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--event-root", type=Path, default=EVENT_ROOT)
-    parser.add_argument("--eqnet-root", type=Path, default=EQNET_ROOT)
-    parser.add_argument("--eqnet-python", type=Path, default=EQNET_PYTHON)
+    parser.add_argument(
+        "--eqnet-root", type=Path, default=EQNET_ROOT,
+        help="Optional EQNet source checkout. Defaults to PYFOCAL_EQNET_ROOT or the installed eqnet package.",
+    )
+    parser.add_argument(
+        "--eqnet-python", type=Path, default=EQNET_PYTHON,
+        help="Python interpreter with EQNet dependencies. Defaults to PYFOCAL_EQNET_PYTHON or the current interpreter.",
+    )
     parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument("--device", choices=("auto", "cpu", "mps", "cuda"), default="auto")
     parser.add_argument("--eqnet-highpass-hz", type=float, default=0.0)
@@ -672,7 +726,9 @@ def main() -> None:
         if args.eqnet_highpass_hz <= 0.0
         else "hp" + f"{args.eqnet_highpass_hz:.2f}".replace(".", "p")
     )
-    output_name = "eqnet_polarity_ak135_22p8km"
+    model_tag = Path(args.taup_model).stem.replace(" ", "_")
+    depth_tag = f"{event.depth_km:g}".replace(".", "p")
+    output_name = f"eqnet_polarity_{model_tag}_{depth_tag}km"
     if filter_tag != "raw":
         output_name += f"_{filter_tag}"
     output_dir = event_root / "inversion" / output_name
@@ -686,7 +742,6 @@ def main() -> None:
         / "eqnet"
         / "PhaseNet-Plus-v1-model_99.pth"
     )
-    checkpoint_hash = ensure_checkpoint(checkpoint)
     picks_filename = (
         "all_picks.csv"
         if filter_tag == "raw"
@@ -694,8 +749,8 @@ def main() -> None:
     )
     picks_path = event_root / "polarity" / "eqnet" / picks_filename
     run_eqnet(
-        eqnet_python=args.eqnet_python.expanduser().resolve(),
-        eqnet_root=args.eqnet_root.expanduser().resolve(),
+        eqnet_python=args.eqnet_python.expanduser().absolute(),
+        eqnet_root=args.eqnet_root,
         checkpoint=checkpoint,
         data_list=data_list,
         output=picks_path,
@@ -762,7 +817,7 @@ def main() -> None:
                 "repository": "https://github.com/AI4EPS/EQNet",
                 "checkpoint_url": CHECKPOINT_URL,
                 "checkpoint_path": str(checkpoint),
-                "checkpoint_sha256": checkpoint_hash,
+                "checkpoint_sha256": pick_checkpoint_sha256(picks_path),
                 "input_highpass_hz": args.eqnet_highpass_hz,
                 "preferred_channel_order": ["BH", "HH"],
             },

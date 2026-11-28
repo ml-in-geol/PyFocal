@@ -36,7 +36,6 @@ class InversionEngine:
     SUPPORTED_METHODS = {
         "least_squares": "Direct least-squares moment tensor inversion",
         "grid_search": "Double-couple strike/dip/rake grid search",
-        "bayesian_mcmc": "Bayesian posterior sampling (MCMC)",
     }
 
     _WINDOW_COMPONENTS = {
@@ -56,8 +55,16 @@ class InversionEngine:
     )
 
     def run(self, req: InversionRequest) -> InversionResult:
+        if req.method == "bayesian_mcmc":
+            # Older configurations could select MCMC even though it never had a solver.
+            return InversionResult(
+                status="not_implemented",
+                summary="Choose grid_search or least_squares to run this saved configuration.",
+            )
         if req.method not in self.SUPPORTED_METHODS:
             return InversionResult(status="error", summary=f"Unknown method: {req.method}")
+        if error := self._phase_travel_time_error(req):
+            return InversionResult(status="error", summary=error)
 
         inversion_dir = self._inversion_output_dir(req)
         had_prior_results = inversion_dir.exists()
@@ -181,41 +188,29 @@ class InversionEngine:
             self._write_result(result, inversion_dir, details)
             return result
 
-        if req.method == "least_squares":
-            try:
-                direct_result = self._run_direct_least_squares(req, inversion_dir)
-            except GridSearchError as exc:
-                result = InversionResult(
-                    status="error",
-                    summary=f"Direct least-squares inversion failed: {exc} {window_summary}",
-                    output_file=inversion_dir / "results.json",
-                )
-                self._write_result(result, inversion_dir, {"windowing": window_summary})
-                return result
-
-            solution = direct_result["solution"]
+        try:
+            direct_result = self._run_direct_least_squares(req, inversion_dir)
+        except GridSearchError as exc:
             result = InversionResult(
-                status="ok",
-                summary=(
-                    f"Direct full-MT least squares used {direct_result['waveform_count']} window traces "
-                    f"at {direct_result['station_count']} stations. Mw={solution['moment_magnitude']:.2f}, "
-                    f"VR={solution['variance_reduction'] * 100.0:.1f}%. {window_summary}"
-                ),
-                moment_tensor=solution,
+                status="error",
+                summary=f"Direct least-squares inversion failed: {exc} {window_summary}",
                 output_file=inversion_dir / "results.json",
             )
-            self._write_result(result, inversion_dir, {"windowing": window_summary, "direct_least_squares": direct_result})
+            self._write_result(result, inversion_dir, {"windowing": window_summary})
             return result
 
+        solution = direct_result["solution"]
         result = InversionResult(
-            status="not_implemented",
+            status="ok",
             summary=(
-                f"{self.SUPPORTED_METHODS[req.method]} is not implemented yet. "
-                f"The requested data windows were prepared successfully. {window_summary}"
+                f"Direct full-MT least squares used {direct_result['waveform_count']} window traces "
+                f"at {direct_result['station_count']} stations. Mw={solution['moment_magnitude']:.2f}, "
+                f"VR={solution['variance_reduction'] * 100.0:.1f}%. {window_summary}"
             ),
+            moment_tensor=solution,
             output_file=inversion_dir / "results.json",
         )
-        self._write_result(result, inversion_dir, {"windowing": window_summary})
+        self._write_result(result, inversion_dir, {"windowing": window_summary, "direct_least_squares": direct_result})
         return result
 
     def window_waveforms(self, req: InversionRequest) -> str:
@@ -224,6 +219,8 @@ class InversionEngine:
         This is intentionally explicit. Normal GUI result loading reads existing
         artifacts and does not change waveform windows.
         """
+        if error := self._phase_travel_time_error(req):
+            return error
         inversion_dir = self._inversion_output_dir(req)
         inversion_dir.mkdir(parents=True, exist_ok=True)
         staging_dir = self._staging_directory(inversion_dir)
@@ -304,8 +301,9 @@ class InversionEngine:
             # directory is read-only or cannot accept diagnostic artifacts.
             return staging_dir
 
-    @staticmethod
+    @classmethod
     def _promote_staged_artifacts(
+        cls,
         staging_dir: Path,
         inversion_dir: Path,
     ) -> Path | None:
@@ -322,6 +320,25 @@ class InversionEngine:
         moved_new: list[tuple[Path, Path]] = []
         archived_old: list[tuple[Path, Path]] = []
         try:
+            index_path = staging_dir / "window_index.json"
+            if index_path.is_file():
+                index = json.loads(index_path.read_text(encoding="utf-8"))
+                for entry in index.values():
+                    if not isinstance(entry, dict):
+                        continue
+                    for phase in cls._WINDOW_COMPONENTS:
+                        filename = entry.get(phase)
+                        if not filename:
+                            continue
+                        source = Path(filename)
+                        if not source.is_absolute():
+                            source = staging_dir / source
+                        try:
+                            relative = source.relative_to(staging_dir)
+                        except ValueError:
+                            continue
+                        entry[phase] = str(inversion_dir / relative)
+                index_path.write_text(json.dumps(index, indent=2), encoding="utf-8")
             for staged in list(staging_dir.iterdir()):
                 destination = inversion_dir / staged.name
                 if destination.exists() or destination.is_symlink():
@@ -358,6 +375,21 @@ class InversionEngine:
             return Path(configured).expanduser().resolve()
         return (req.event_root / "inversion").resolve()
 
+    @staticmethod
+    def _window_path(
+        inversion_dir: Path,
+        station: str,
+        phase: str,
+        configured_path: Any,
+    ) -> Path:
+        # Prefer this bundle's windows, even if a copied bundle's old absolute
+        # paths still exist. Never pair a moved result with another run's data.
+        local = inversion_dir / "windows" / station / f"{phase}.sac"
+        if local.is_file():
+            return local
+        path = Path(str(configured_path)).expanduser()
+        return path if path.is_absolute() else inversion_dir / path
+
     def _write_config(self, req: InversionRequest, inversion_dir: Path) -> None:
         payload = asdict(req)
         payload["event"] = asdict(req.event)
@@ -377,7 +409,19 @@ class InversionEngine:
             # cannot be written, for example on a read-only output directory.
             pass
 
+    def _phase_travel_time_error(self, req: InversionRequest) -> str | None:
+        source = str(req.extra_options.get("phase_travel_times", "taup")).strip().lower()
+        if source == "taup":
+            return None
+        if self._windowing_mode(req) == "regional_full_waveform" and not (
+            self._bool_opt(req, "regional_include_p", False) and self._bool_opt(req, "use_p", True)
+        ):
+            return None  # Regional group-velocity windows do not use phase travel times.
+        return f"Unsupported phase travel-time source {source!r}. Select TauP for phase windows."
+
     def _window_waveforms(self, req: InversionRequest, inversion_dir: Path) -> str:
+        if error := self._phase_travel_time_error(req):
+            return error
         try:
             import numpy as np
             from obspy import read
@@ -394,7 +438,10 @@ class InversionEngine:
         except Exception as exc:
             return f"Windowing skipped (could not read processed SAC files: {exc})."
 
-        source_units = read_waveform_unit_from_event_root(req.event_root) or "DISP"
+        source_units = read_waveform_unit_from_event_root(req.event_root)
+        if source_units is None and (req.event_root / "waveforms" / "processing.json").exists():
+            return "Windowing skipped (processing metadata must identify physical DISP, VEL, or ACC units)."
+        source_units = source_units or "DISP"
         target_units = normalize_waveform_unit(req.extra_options.get("waveform_units", "DISP"))
         if source_units != target_units:
             try:
@@ -417,9 +464,6 @@ class InversionEngine:
         )
         taup_model = None
         if windowing_mode == "phase_windows" or regional_include_p:
-            phase_tt = req.extra_options.get("phase_travel_times", "taup").strip().lower()
-            if phase_tt != "taup":
-                return "Windowing skipped (user-provided phase travel times are not implemented yet)."
             taup_name = (req.velocity_model or "ak135").strip() or "ak135"
             try:
                 from obspy.taup import TauPyModel
@@ -1080,13 +1124,24 @@ class InversionEngine:
                 if not filename:
                     continue
                 try:
-                    tr = read(str(filename))[0]
+                    tr = read(str(self._window_path(inversion_dir, station, phase, filename)))[0]
                 except Exception:
                     continue
                 if tr.stats.npts > 1:
                     traces.append((phase, tr))
             if not traces:
                 continue
+            if (
+                not fixed_alignment
+                and p_alignment_mode == "shared_waveform_xcorr"
+                and any(phase in {"Pz", "Pr"} for phase, _trace in traces)
+            ):
+                raise GridSearchError(
+                    "Direct least-squares inversion does not support "
+                    "p_time_alignment='shared_waveform_xcorr' for included P windows. "
+                    "Use p_time_alignment='phase_pick_anchored' or 'none', "
+                    "or use grid_search for shared P-wave cross-correlation."
+                )
 
             try:
                 greens = forward_solver.get_greens_function(
@@ -1122,10 +1177,13 @@ class InversionEngine:
                     np.isfinite(observed)
                     & np.all(np.isfinite(design), axis=1)
                 )
-                if int(valid.sum()) < 4:
+                if not valid.all():
+                    station_errors.append(f"{station} {phase}: non-finite or gapped samples")
+                    continue
+                if len(observed) < 4:
                     continue
                 design, observed, delta_s = self._resample_grid_fit_data(
-                    design[valid], observed[valid], float(tr.stats.delta), fit_sample_rate_hz, np
+                    design, observed, float(tr.stats.delta), fit_sample_rate_hz, np
                 )
                 if len(observed) >= 4:
                     records.append({"phase": phase, "design": design, "observed": observed, "delta_s": delta_s})
@@ -1696,7 +1754,7 @@ class InversionEngine:
                 if not filename:
                     continue
                 try:
-                    tr = read(str(filename))[0]
+                    tr = read(str(self._window_path(inversion_dir, station, phase, filename)))[0]
                 except Exception:
                     continue
                 if tr.stats.npts > 1:
@@ -1741,10 +1799,11 @@ class InversionEngine:
                     np.isfinite(observed)
                     & np.all(np.isfinite(design), axis=1)
                 )
-                if int(valid.sum()) < 4:
+                if not valid.all():
+                    station_errors.append(f"{station} {phase}: non-finite or gapped samples")
                     continue
-                observed = observed[valid]
-                design = design[valid]
+                if len(observed) < 4:
+                    continue
                 design, observed, delta_s = self._resample_grid_fit_data(
                     design,
                     observed,
@@ -2014,10 +2073,8 @@ class InversionEngine:
             if point in reference_points
         }
 
-        coefficients = np.asarray(
-            [self._double_couple_coefficients(strike, dip, rake) for strike, dip, rake in grid_points],
-            dtype=float,
-        )
+        coordinates = np.asarray(grid_points, dtype=float)
+        coefficients = self._double_couple_coefficients(*coordinates.T).T
         candidates: list[dict[str, Any]] = []
         reference_solutions: list[dict[str, Any]] = []
         best_alignment: list[dict[str, Any]] = []
@@ -2154,6 +2211,7 @@ class InversionEngine:
                     payload_sse,
                     payload_energy,
                     payload_count,
+                    coefficient=coefficients[idx],
                 )
                 solution.update(
                     {
@@ -2203,6 +2261,7 @@ class InversionEngine:
                     sse,
                     energy,
                     int(counts[idx]),
+                    coefficient=coefficients[idx],
                 )
                 candidates.append(solution)
                 if idx in reference_indices:
@@ -2239,6 +2298,7 @@ class InversionEngine:
                     sse,
                     data_energy,
                     sample_count,
+                    coefficient=coefficient,
                 )
                 candidates.append(solution)
                 if idx in reference_indices:
@@ -2251,6 +2311,8 @@ class InversionEngine:
 
         if not candidates:
             raise GridSearchError("No finite strike/dip/rake candidates were evaluated.")
+        evaluated_candidate_count = len(candidates)
+        candidates, polarity_constraints = self._constrain_grid_polarities(req, candidates)
         candidates.sort(
             key=lambda item: (
                 -item.get("objective_reduction", item["variance_reduction"]),
@@ -2307,7 +2369,8 @@ class InversionEngine:
                 "dip_step_deg": dip_step,
                 "rake_step_deg": rake_step,
             },
-            "evaluated_candidates": len(candidates),
+            "evaluated_candidates": evaluated_candidate_count,
+            "polarity_constraints": polarity_constraints,
             "station_count": len(used_stations),
             "waveform_count": len(used_windows),
             "sample_count": int(best["sample_count"]),
@@ -2399,6 +2462,42 @@ class InversionEngine:
                 ),
             },
         }
+
+    def _constrain_grid_polarities(self, req, candidates):
+        path_text = str(req.extra_options.get("polarity_observations_path", "")).strip()
+        if not path_text:
+            return candidates, None
+        if self._bool_opt(req, "grid_search_depth", False):
+            raise GridSearchError("Polarity constraints require depth-specific takeoff angles; use a fixed-depth search.")
+        from pyfocal.services.polarity import (
+            PolarityInversionError, PolarityObservation, constrain_waveform_candidates,
+            weight_waveform_polarity_candidates,
+        )
+
+        path = Path(path_text).expanduser()
+        if not path.is_absolute():
+            path = req.event_root / path
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, list):
+                raise ValueError("Expected a JSON array of polarity observations.")
+            observations = [PolarityObservation(**item) for item in payload]
+            if req.extra_options.get("polarity_objective_mode", "hard") == "weighted":
+                if self._grid_misfit_mode(req) != "waveform":
+                    raise ValueError("The weighted polarity objective currently requires waveform grid misfit.")
+                retained, details = weight_waveform_polarity_candidates(candidates, observations,
+                    polarity_weight=float(req.extra_options.get("polarity_objective_weight", .5)))
+            else:
+                mismatches = float(req.extra_options.get("polarity_maximum_mismatches", 0))
+                if not math.isfinite(mismatches) or not mismatches.is_integer():
+                    raise ValueError("Maximum polarity mismatches must be an integer.")
+                retained, details = constrain_waveform_candidates(
+                    candidates, observations, maximum_mismatches=int(mismatches)
+                )
+        except (OSError, TypeError, ValueError, PolarityInversionError) as exc:
+            raise GridSearchError(f"Invalid polarity constraints: {exc}") from exc
+        details["observations_path"] = str(path.resolve())
+        return retained, details
 
     def _minson_design_matrix(
         self,
@@ -2867,7 +2966,11 @@ class InversionEngine:
         """Return a safe common rate for the filtered grid-search waveforms."""
         requested = self._positive_float_opt(req, "grid_fit_sample_rate_hz", 1.0)
         phases = (
-            ("Regional_z",)
+            ("Regional_z", "Pz")
+            if self._windowing_mode(req) == "regional_full_waveform"
+            and self._bool_opt(req, "regional_include_p", False)
+            and self._bool_opt(req, "use_p", True)
+            else ("Regional_z",)
             if self._windowing_mode(req) == "regional_full_waveform"
             else ("Pz", "Sz", "Rayleigh_z", "Love_t")
         )
@@ -2884,11 +2987,12 @@ class InversionEngine:
         if delta_s <= 0.0 or len(observed) < 2:
             return design, observed, delta_s
         source_rate_hz = 1.0 / delta_s
-        if source_rate_hz <= target_rate_hz * 1.001:
+        if math.isclose(source_rate_hz, target_rate_hz, rel_tol=1.0e-9):
             return design, observed, delta_s
         target_delta_s = 1.0 / target_rate_hz
         duration_s = (len(observed) - 1) * delta_s
-        target_time = np.arange(0.0, duration_s + 0.25 * target_delta_s, target_delta_s)
+        target_count = int(math.floor(duration_s / target_delta_s + 1.0e-9)) + 1
+        target_time = np.arange(target_count, dtype=float) * target_delta_s
         source_time = np.arange(len(observed), dtype=float) * delta_s
         data = np.interp(target_time, source_time, observed)
         columns = [np.interp(target_time, source_time, design[:, column]) for column in range(design.shape[1])]
@@ -3181,45 +3285,6 @@ class InversionEngine:
         selected = np.argmax(score, axis=1)
         return selected, common_lags, score[np.arange(len(coefficients)), selected]
 
-    def _score_seeded_station_aligned_grid(
-        self,
-        coefficients,
-        base_normal,
-        base_projection,
-        base_energy: float,
-        base_count: int,
-        station_records: list[dict[str, Any]],
-        residual_penalty: float,
-        np,
-    ):
-        """Profile one small residual time shift per station and candidate."""
-        candidate_count = len(coefficients)
-        normal = np.broadcast_to(base_normal, (candidate_count, 6, 6)).copy()
-        projection = np.broadcast_to(base_projection, (candidate_count, 6)).copy()
-        energy = np.full(candidate_count, base_energy, dtype=float)
-        counts = np.full(candidate_count, base_count, dtype=int)
-        for station_record in station_records:
-            selected, lags, _scores = self._station_alignment_selection(
-                coefficients, station_record, residual_penalty, np
-            )
-            if len(lags) == 0:
-                continue
-            for record in station_record["records"]:
-                terms = record["terms"]
-                indices = np.searchsorted(terms["lag_samples"], lags[selected])
-                normal += terms["normal_matrices"][indices]
-                projection += terms["data_projections"][indices]
-                energy += terms["data_energies"][indices]
-                counts += terms["sample_counts"][indices]
-        numerator = np.einsum("ci,ci->c", coefficients, projection, optimize=True)
-        denominator = np.einsum("ci,cij,cj->c", coefficients, normal, coefficients, optimize=True)
-        scalar_moment = np.full(candidate_count, float("nan"), dtype=float)
-        valid = np.isfinite(numerator) & np.isfinite(denominator) & (denominator > 0.0)
-        scalar_moment[valid] = numerator[valid] / denominator[valid]
-        sse = np.full(candidate_count, float("nan"), dtype=float)
-        sse[valid] = np.maximum(0.0, energy[valid] - numerator[valid] * scalar_moment[valid])
-        return scalar_moment, sse, energy, counts
-
     def _seeded_station_alignment_details(self, coefficients, station_records, residual_penalty: float, np):
         """Expand the best station residual lag into phase-specific total shifts."""
         details: list[dict[str, Any]] = []
@@ -3320,8 +3385,10 @@ class InversionEngine:
         sse: float,
         data_energy: float,
         sample_count: int,
+        *,
+        coefficient=None,
     ) -> dict[str, float]:
-        coeff = self._double_couple_coefficients(strike, dip, rake)
+        coeff = self._double_couple_coefficients(strike, dip, rake) if coefficient is None else coefficient
         mw = (2.0 / 3.0) * (math.log10(scalar_moment) - 9.1) if scalar_moment > 0.0 else float("nan")
         return {
             "strike_deg": float(strike),

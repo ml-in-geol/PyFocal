@@ -4,7 +4,7 @@
 # define_macros=[("CYTHON_TRACE_NOGIL", "1")]
 import numpy as np
 # Modified by PyFocal: use C double sqrt explicitly for Cython 3 compatibility.
-from libc.math cimport fabs, sqrt
+from libc.math cimport fabs, sqrt, INFINITY
 
 cpdef taup(const int src_lay_input, const int rcv_lay_input, const double[:] thickness, const double[:] velocity, const double[:] receiver_distance):
     # * init some values
@@ -102,14 +102,27 @@ cdef double travel(double distance, double p0_gauss, int topp, int bttm, double[
     cdef double result = distance * p0_gauss, p0_gauss2 = p0_gauss**2
     # result += np.sum(np.sqrt(p2[topp-1:bttm]-p0_gauss2)*ray_len[topp-1:bttm])
     cdef int index
+    cdef double vertical2
     for index in range(topp - 1, bttm):
-        result += sqrt(p2[index] - p0_gauss2) * ray_len[index]
+        if ray_len[index] == 0.:
+            continue
+        vertical2 = p2[index] - p0_gauss2
+        # A critical slowness squared can round a few ulps above 1/v**2.
+        if vertical2 < 0. and vertical2 >= -1.e-14 * p2[index]:
+            vertical2 = 0.
+        result += sqrt(vertical2) * ray_len[index]
     return result
 
 cdef double dtdp(double distance, double p0_gauss, int topp, int bttm, double[:] ray_len, double[:] p2):
     cdef double p0_gauss2 = p0_gauss**2, result = 0
     cdef int index
+    cdef double vertical2
     for index in range(topp - 1, bttm):
-        result -= ray_len[index] / sqrt(p2[index] - p0_gauss2)
+        if ray_len[index] == 0.:
+            continue
+        vertical2 = p2[index] - p0_gauss2
+        if vertical2 <= 0.:
+            return -INFINITY
+        result -= ray_len[index] / sqrt(vertical2)
     result = distance + p0_gauss * result
     return result

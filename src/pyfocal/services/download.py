@@ -5,6 +5,7 @@ import json
 import math
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from uuid import uuid4
 
 from pyfocal.models import DownloadRequest
 from pyfocal.utils import AppLogger
@@ -23,7 +24,8 @@ class WaveformDownloader:
     def download(self, req: DownloadRequest) -> tuple[Path, str]:
         output_root = self._output_root(req)
         event_root = ensure_event_layout(output_root, req.event)
-        write_event_metadata(event_root, req.event)
+        if not (event_root / "metadata" / "event.json").is_file():
+            write_event_metadata(event_root, req.event)
 
         origin_utc = self._as_utc(req.event.origin_time)
         start_dt = origin_utc - timedelta(seconds=req.before_origin_s)
@@ -32,7 +34,6 @@ class WaveformDownloader:
         try:
             from obspy import UTCDateTime
             from obspy.clients.fdsn import Client
-            from obspy.core import Stream
         except Exception as exc:
             self._log(f"ObsPy unavailable for download: {exc}")
             return (
@@ -84,28 +85,40 @@ class WaveformDownloader:
                 "processed data for this event were left unchanged.",
             )
 
-        merged = Stream()
         merged = streams[0]
         for st in streams[1:]:
             merged += st
-        merged.write(str(mseed_path), format="MSEED")
-
-        inv.write(str(inventory_path), format="STATIONXML")
+        staging_dir = event_root / "waveforms" / f".download-staging-{uuid4().hex}"
+        staged_raw = staging_dir / "raw"
+        staged_processed = staging_dir / "processed"
+        staged_raw.mkdir(parents=True)
+        staged_processed.mkdir()
+        try:
+            merged.write(str(staged_raw / mseed_path.name), format="MSEED")
+            inv.write(str(staged_raw / inventory_path.name), format="STATIONXML")
+            processed_count = self._process_and_write_sac(merged, inv, req, staged_processed)
+            if processed_count == 0:
+                return (
+                    event_root,
+                    "Downloaded traces could not be processed. Existing raw and processed "
+                    f"data were left unchanged. Diagnostic files were retained at {staging_dir}.",
+                )
+            archive_dir = self._promote_download(staging_dir, event_root / "waveforms")
+        except Exception as exc:
+            raise RuntimeError(
+                f"Download replacement failed; prior waveform data were preserved. "
+                f"Diagnostic files remain at {staging_dir}: {exc}"
+            ) from exc
+        write_event_metadata(event_root, req.event)
         self._log(f"Download wrote {len(streams)} station waveform groups to {mseed_path}")
-
         processed_dir = event_root / "waveforms" / "processed"
-        removed = self._reset_processed_sac(processed_dir)
-        if removed:
-            self._log(
-                f"Removed {removed} stale processed SAC files before reprocessing."
-            )
-        processed_count = self._process_and_write_sac(merged, inv, req, processed_dir)
         self._log(f"Processing wrote {processed_count} SAC files to {processed_dir}")
         return (
             event_root,
             (
                 f"Downloaded {len(streams)} station waveform groups to {mseed_path} and {inventory_path}. "
                 f"Processed {processed_count} SAC files in {processed_dir}."
+                + (f" Replaced products were archived at {archive_dir}." if archive_dir else "")
             ),
         )
 
@@ -190,21 +203,60 @@ class WaveformDownloader:
         return Path(req.output_root).expanduser().resolve()
 
     @staticmethod
-    def _reset_processed_sac(processed_dir: Path) -> int:
-        """Remove only generated SAC products from a successful replacement."""
-        processed_dir.mkdir(parents=True, exist_ok=True)
-        removed = 0
-        for path in processed_dir.iterdir():
-            if path.is_file() and path.suffix.lower() == ".sac":
-                path.unlink()
-                removed += 1
-        return removed
+    def _promote_download(staging_dir: Path, waveforms_dir: Path) -> Path | None:
+        """Replace only generated products, with rollback and retained history."""
+        archive_dir = waveforms_dir / ".pyfocal-download-history" / uuid4().hex
+        new_files = [
+            staging_dir / "raw" / "waveforms.mseed",
+            staging_dir / "raw" / "stations.xml",
+            staging_dir / "processing.json",
+            *sorted((staging_dir / "processed").glob("*.sac")),
+        ]
+        new_files = [path for path in new_files if path.is_file()]
+        old_files = [
+            waveforms_dir / "raw" / "waveforms.mseed",
+            waveforms_dir / "raw" / "stations.xml",
+            waveforms_dir / "processing.json",
+            *[
+                path for path in (waveforms_dir / "processed").iterdir()
+                if path.is_file() and path.suffix.lower() == ".sac"
+            ],
+        ]
+        archived_old: list[tuple[Path, Path]] = []
+        moved_new: list[tuple[Path, Path]] = []
+        try:
+            for old in old_files:
+                if not old.is_file():
+                    continue
+                archived = archive_dir / old.relative_to(waveforms_dir)
+                archived.parent.mkdir(parents=True, exist_ok=True)
+                old.replace(archived)
+                archived_old.append((old, archived))
+            for staged in new_files:
+                destination = waveforms_dir / staged.relative_to(staging_dir)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                staged.replace(destination)
+                moved_new.append((staged, destination))
+        except Exception:
+            for staged, destination in reversed(moved_new):
+                destination.replace(staged)
+            for old, archived in reversed(archived_old):
+                archived.replace(old)
+            raise
+        for directory in (staging_dir / "raw", staging_dir / "processed", staging_dir):
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+        return archive_dir if archived_old else None
 
     def _process_and_write_sac(self, stream, inv, req: DownloadRequest, processed_dir: Path) -> int:
         try:
-            from obspy import Stream
+            import numpy as np
+            from obspy import Stream, UTCDateTime
             from obspy.core import AttribDict
             from obspy.geodetics import gps2dist_azimuth
+            from obspy.io.sac.util import get_sac_reftime, obspy_to_sac_header
         except Exception as exc:
             self._log(f"Skipping processing, ObsPy submodules unavailable: {exc}")
             return 0
@@ -216,15 +268,36 @@ class WaveformDownloader:
         processed_dir.mkdir(parents=True, exist_ok=True)
         response_output = "DISP"
         work = stream.copy()
+        gap_samples: dict[str, int] = {}
+        for gap in work.get_gaps():
+            if gap[7] > 0:
+                trace_id = ".".join(gap[:4])
+                gap_samples[trace_id] = gap_samples.get(trace_id, 0) + int(gap[7])
+        skipped_gapped_channels: dict[str, dict[str, object]] = {}
         # Merge by trace id up front so response removal runs on continuous traces
-        # and we do not later overwrite multiple segments with the same filename.
+        # without inventing missing data or smoothing conflicting overlaps.
         try:
-            work.merge(method=1, fill_value="interpolate")
+            work.merge(method=0, fill_value=None)
         except Exception as exc:
             self._log(f"Pre-response merge skipped: {exc}")
 
         corrected = Stream()
         for tr in work:
+            missing_samples = gap_samples.get(tr.id, 0)
+            masked_samples = int(np.ma.count_masked(tr.data))
+            if missing_samples or masked_samples:
+                skipped_gapped_channels[tr.id] = {
+                    "trace_id": tr.id,
+                    "missing_sample_count": missing_samples,
+                    "masked_sample_count": masked_samples,
+                    "reason": "gaps_or_conflicting_overlaps",
+                }
+                self._log(
+                    f"Skipped {tr.id}: gaps or conflicting overlaps "
+                    f"({missing_samples} missing, {masked_samples} masked samples); "
+                    "raw data were retained."
+                )
+                continue
             try:
                 tr.detrend("demean")
                 tr.detrend("linear")
@@ -246,7 +319,11 @@ class WaveformDownloader:
                 self._log(f"Response removal failed for {tr.id}: {exc}")
 
         if len(corrected) == 0:
-            self._log("All traces failed response removal.")
+            self._log("No usable traces remain after gap checks and response removal.")
+            self._write_processing_metadata(
+                processed_dir, response_output,
+                skipped_gapped_channels=list(skipped_gapped_channels.values()),
+            )
             return 0
 
         grouped: dict[tuple[str, str, str], Stream] = {}
@@ -276,6 +353,7 @@ class WaveformDownloader:
 
             final += grp
 
+        origin_time = UTCDateTime(self._as_utc(req.event.origin_time))
         written = 0
         used_names: dict[str, int] = {}
         for tr in final:
@@ -287,7 +365,10 @@ class WaveformDownloader:
                 dist_m, az, baz = gps2dist_azimuth(req.event.latitude, req.event.longitude, stla, stlo)
                 gcarc = dist_m / (6371000.0 * math.pi / 180.0)
 
-                tr.stats.sac = AttribDict()
+                # SAC's millisecond reference leaves sub-millisecond start time in b.
+                # Anchor o to that same reference, not directly to stats.starttime.
+                tr.stats.sac = AttribDict(obspy_to_sac_header(tr.stats, keep_sac_header=False))
+                tr.stats.sac.o = float(origin_time - get_sac_reftime(tr.stats.sac))
                 tr.stats.sac.evla = float(req.event.latitude)
                 tr.stats.sac.evlo = float(req.event.longitude)
                 tr.stats.sac.evdp = float(req.event.depth_km)
@@ -313,34 +394,55 @@ class WaveformDownloader:
             except Exception as exc:
                 self._log(f"SAC write failed for {tr.id}: {exc}")
 
-        self._write_processing_metadata(processed_dir, response_output)
+        self._write_processing_metadata(
+            processed_dir, response_output,
+            skipped_gapped_channels=list(skipped_gapped_channels.values()),
+        )
         return written
 
     def _response_prefilt(self, tr) -> tuple[float, float, float, float]:
         """Build a stable, sample-rate-aware pre-filter for remove_response."""
         try:
             dt = float(tr.stats.delta)
-        except Exception:
-            dt = 0.0
-        nyq = 0.5 / dt if dt > 0 else 0.5
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ValueError("Response pre-filter requires a finite, positive sample interval.") from exc
+        if not math.isfinite(dt) or dt <= 0.0:
+            raise ValueError("Response pre-filter requires a finite, positive sample interval.")
+        nyq = 0.5 / dt
 
         # Keep long-period protection at low frequencies, and avoid hard-coding a
         # low high-frequency corner that suppresses most earthquake signal.
         f1 = 0.001
         f2 = 0.002
-        f4 = min(0.49 * nyq, 2.0)
-        f3 = min(0.45 * nyq, 1.5)
-        if f3 <= f2:
-            f3 = min(max(f2 * 2.0, 0.01), 0.8 * nyq)
-        if f4 <= f3:
-            f4 = min(max(f3 * 1.2, f3 + 0.01), 0.98 * nyq)
+        f3 = 0.90 * nyq
+        f4 = 0.98 * nyq
+        if not math.isfinite(nyq) or not 0.0 < f1 < f2 < f3 < f4 < nyq:
+            raise ValueError(
+                f"Nyquist frequency {nyq:g} Hz cannot support strictly ascending "
+                "response pre-filter corners with fixed 0.001/0.002 Hz low corners."
+            )
         return (float(f1), float(f2), float(f3), float(f4))
 
-    def _write_processing_metadata(self, processed_dir: Path, response_output: str) -> None:
+    def _write_processing_metadata(
+        self,
+        processed_dir: Path,
+        response_output: str,
+        *,
+        skipped_gapped_channels: list[dict[str, object]] | None = None,
+    ) -> None:
         meta_path = processed_dir.parent / "processing.json"
         payload = {
             "response_output": response_output,
             "generated_utc": datetime.now(timezone.utc).isoformat(),
+            "response_prefilter": {
+                "low_corners_hz": [0.001, 0.002],
+                "high_corner_nyquist_fractions": [0.90, 0.98],
+            },
+            "gap_qc": {
+                "policy": "merge_without_gap_fill_skip_gapped_or_masked_channels",
+                "skipped_channel_count": len(skipped_gapped_channels or []),
+                "skipped_channels": skipped_gapped_channels or [],
+            },
         }
         try:
             meta_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")

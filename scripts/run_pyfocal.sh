@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ENV="${PYFOCAL_ENV:-$ROOT/.condaenv}"
-
-export MPLCONFIGDIR="$ROOT/.cache/matplotlib"
-if [[ -d "$ENV/share/proj" ]]; then
-  export PROJ_DATA="$ENV/share/proj"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+prefix="${PYFOCAL_ENV:-${VIRTUAL_ENV:-${CONDA_PREFIX:-}}}"
+if [[ -z "$prefix" ]] && command -v pyfocal >/dev/null; then
+  exec pyfocal "$@"
 fi
-
-if [[ ! -x "$ENV/bin/pyfocal" ]]; then
-  echo "PyFocal is not installed in $ENV. Run: $ENV/bin/python -m pip install -e '$ROOT[seismic,maps]'" >&2
+if [[ -z "$prefix" ]]; then
+  for candidate in "$root/.venv" "$root/.condaenv"; do
+    if [[ -x "$candidate/bin/pyfocal" ]]; then
+      prefix="$candidate"
+      break
+    fi
+  done
+fi
+if [[ ! -x "$prefix/bin/pyfocal" || -z "$prefix" ]]; then
+  echo 'Activate your PyFocal environment or set PYFOCAL_ENV to its directory.' >&2
   exit 1
 fi
-
-exec "$ENV/bin/pyfocal" "$@"
+if [[ -z "${PROJ_DATA:-}" && -d "$prefix/share/proj" ]]; then
+  export PROJ_DATA="$prefix/share/proj"
+fi
+exec "$prefix/bin/pyfocal" "$@"

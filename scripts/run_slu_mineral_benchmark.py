@@ -8,8 +8,7 @@ import json
 from datetime import datetime
 from pathlib import Path
 
-from obspy import read
-
+from pyfocal.gui.defaults import discover_gui_path_defaults
 from pyfocal.models import InversionRequest, SeismicEvent
 from pyfocal.services.inversion import InversionEngine
 from pyfocal.services.project import save_project_for_inversion
@@ -52,22 +51,18 @@ SLU_STATIONS = (
 
 
 def parse_args() -> argparse.Namespace:
+    defaults = discover_gui_path_defaults()
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--event-root",
         type=Path,
-        default=Path(
-            "/Users/rossrm/Tools/PyFocal/"
-            "pyfocal_runs/events/20110823T175104_se609212"
-        ),
+        default=defaults.runs_root / "events" / "20110823T175104_se609212",
     )
     parser.add_argument(
         "--database",
         type=Path,
-        default=Path(
-            "/Users/rossrm/Documents/instaseis_databases/"
-            "cus_mean_1d_2s_database"
-        ),
+        default=defaults.instaseis_database,
+        help="CUS Instaseis database directory (default: PYFOCAL_INSTASEIS_DB or a discovered database).",
     )
     parser.add_argument(
         "--forward-solver",
@@ -77,9 +72,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--pyfk-model",
         type=Path,
-        default=Path(
-            "/Users/rossrm/Tools/PyFocal/models/velocity/crust1_cus_mean.nd"
-        ),
+        default=defaults.pyfk_model,
+        help="PyFK continuation model (default: PYFOCAL_PYFK_MODEL or the bundled CUS profile).",
     )
     parser.add_argument(
         "--pyfk-model-mode",
@@ -89,15 +83,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--crust1-data",
         type=Path,
-        default=Path(
-            "/Users/rossrm/Tools/AxiSEM3D/examples/"
-            "02_3d_crust_S362ANI_regional/crust1.0_raw_data"
-        ),
+        default=defaults.crust1_directory,
+        help="Directory containing the four CRUST1.0 grids (default: PYFOCAL_CRUST1_DATA or a discovered grid).",
     )
     parser.add_argument(
         "--pyfk-path-cache",
         type=Path,
-        default=Path.home() / ".cache" / "pyfocal" / "path_models",
+        default=defaults.path_model_cache,
     )
     parser.add_argument("--pyfk-path-sample-step-km", type=float, default=50.0)
     parser.add_argument("--pyfk-path-mantle-splice-km", type=float, default=60.0)
@@ -157,13 +149,23 @@ def parse_args() -> argparse.Namespace:
         "--output-name",
         help="Output subdirectory name; a reproducible default is selected automatically.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.forward_solver == "instaseis" and args.database is None:
+        parser.error("supply --database or set PYFOCAL_INSTASEIS_DB for Instaseis")
+    if args.forward_solver == "pyfk":
+        if args.pyfk_model is None:
+            parser.error("supply --pyfk-model or set PYFOCAL_PYFK_MODEL for PyFK")
+        if args.pyfk_model_mode == "crust1_path_average" and args.crust1_data is None:
+            parser.error("supply --crust1-data or set PYFOCAL_CRUST1_DATA for path averaging")
+    return args
 
 
 def complete_broadband_rtz_stations(
     processed_directory: Path,
     maximum_distance_deg: float,
 ) -> list[str]:
+    from obspy import read
+
     components: dict[str, set[str]] = {}
     distances: dict[str, float] = {}
     for filename in processed_directory.glob("*.sac"):
@@ -238,10 +240,10 @@ def main() -> None:
         ),
         extra_options={
             "forward_solver": args.forward_solver,
-            "instaseis_db_path": str(args.database),
-            "pyfk_model_path": str(args.pyfk_model),
+            "instaseis_db_path": str(args.database or ""),
+            "pyfk_model_path": str(args.pyfk_model or ""),
             "pyfk_model_mode": args.pyfk_model_mode,
-            "crust1_data_path": str(args.crust1_data),
+            "crust1_data_path": str(args.crust1_data or ""),
             "pyfk_path_cache_dir": str(args.pyfk_path_cache),
             "pyfk_path_sample_step_km": str(args.pyfk_path_sample_step_km),
             "pyfk_path_mantle_splice_depth_km": str(

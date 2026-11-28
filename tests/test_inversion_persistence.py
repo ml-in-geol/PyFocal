@@ -48,6 +48,26 @@ class InversionPersistenceTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def test_unavailable_options_are_rejected_before_any_files_change(self) -> None:
+        engine = InversionEngine()
+        self.assertNotIn("bayesian_mcmc", engine.SUPPORTED_METHODS)
+        with tempfile.TemporaryDirectory() as tempdir:
+            event_root = Path(tempdir)
+            output = event_root / "new-inversion"
+            req = self._request(event_root, output)
+            req.method = "bayesian_mcmc"
+            self.assertEqual(engine.run(req).status, "not_implemented")
+            self.assertEqual(list(event_root.iterdir()), [])
+
+            req.method = "grid_search"
+            req.extra_options["phase_travel_times"] = "user provided"
+            for mode in ("phase_windows", "regional_full_waveform"):
+                with self.subTest(mode=mode):
+                    req.extra_options.update(windowing_mode=mode, regional_include_p="true")
+                    self.assertIn("Select TauP", engine.run(req).summary)
+                    self.assertIn("Select TauP", engine.window_waveforms(req))
+                    self.assertEqual(list(event_root.iterdir()), [])
+
     def test_failed_rerun_preserves_existing_artifacts(self) -> None:
         engine = InversionEngine()
         with tempfile.TemporaryDirectory() as tempdir:

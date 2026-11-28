@@ -13,33 +13,24 @@ tabs is the single event-directory selector used throughout the workflow. Select
 an event derives its expected event directory automatically; downloading data
 confirms that directory, while **Browse Existing Event** opens a previous run.
 
-## Why this GUI stack
+## Install and run
 
-PyFocal uses **Tkinter** because it ships with standard Python and is highly portable across macOS/Linux/Windows without requiring heavy GUI runtimes.
-
-## Install
-
-```bash
-pip install -e .
-```
-
-Optional seismic stack:
+From a clone of this repository, use Python 3.10 or newer with Tk support.
+Create an environment, install the waveform and mapping dependencies, and
+launch the GUI from that environment.
 
 ```bash
-pip install -e ".[seismic]"
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install ".[seismic,maps]"
+pyfocal
 ```
 
-Optional mapping stack (Cartopy coastlines + plate boundaries):
-
-```bash
-pip install -e ".[maps]"
-```
-
-## Run
-
-```bash
-./scripts/run_pyfocal.sh
-```
+On Windows PowerShell, activate with `.\.venv\Scripts\Activate.ps1`.
+To check Tk, run `python -m tkinter` on a machine with a graphical display.
+For development, add `-e` to the project install command. The basic package
+installs with `python -m pip install .`. The `tomography` extra adds support
+for the optional EUS-DGR model. PyFK installation is described under Forward Solvers.
 
 ## Current status
 
@@ -64,11 +55,12 @@ The following workflow is implemented:
 - Reproducible inversion configuration, window index, ranked results, and preferred mechanism display
 - Interactive observed/synthetic record sections with zooming and horizontal synthetic dragging
 
-The following are placeholders for next iterations:
-
-- Full provider federation beyond FDSN defaults
-- Bayesian/MCMC and advanced uncertainty quantification
-- User-provided travel-time input, source-time-function inversion, and formal uncertainty models
+Downloads stage new products before replacing prior data and retain replaced
+products in `<event_root>/waveforms/.pyfocal-download-history/`. Processing
+does not interpolate missing data: channels with gaps or conflicting overlaps
+are skipped and listed in `waveforms/processing.json`. Response-removal
+high-frequency corners follow the channel Nyquist frequency; old processed
+files must be regenerated to recover frequencies lost under an older prefilter.
 
 ## Forward Solvers
 
@@ -76,6 +68,7 @@ Select `grid_search` in **4) Inversion**, then choose either `instaseis` or `pyf
 
 GUI paths are populated opportunistically and are not startup requirements:
 
+- `PYFOCAL_CACHE_DIR` sets the cache root for maps, model discovery, and path models.
 - `PYFOCAL_RUNS_DIR` overrides the project run directory.
 - `PYFOCAL_INSTASEIS_DB` overrides the default Instaseis database.
 - `PYFOCAL_PYFK_MODEL` overrides the packaged CUS continuation model.
@@ -112,15 +105,18 @@ six-component moment-tensor solve. For the latter, PyFocal lazily computes the
 additional explosive-source Green's functions needed to resolve the isotropic
 term; ordinary grid searches do not pay that extra cost.
 
-PyFK is an optional runtime dependency and is not installed by `.[seismic]`. The official PyFK `0.3.x` package declares Python `<3.10`, while PyFocal requires Python `>=3.10`. This repository therefore includes an Apache-2.0 CPU compatibility build under `vendor/pyfk`, based on upstream commit `810e77dee6e7fe12ebac41832dfc17e6b7bab29f`. Install or rebuild it in `.condaenv` with:
+To use the PyFK solver, install the bundled CPU compatibility build into the
+same Python environment. The Cython extensions require a C99-compatible compiler.
+Upstream supports this backend on macOS and Linux.
+From the checkout run
 
 ```bash
-./scripts/install_pyfk_compat.sh
+python -m pip install ./vendor/pyfk
 ```
 
 The local package reports version `0.3.1+pyfocal`. Its provenance and compatibility changes are documented in `vendor/pyfk/PYFOCAL_COMPAT.md`. See the [upstream PyFK repository](https://github.com/ziyixi/pyfk) for the original project.
 
-For Rayleigh Z and Love T, the default `waveform_xcorr` option independently aligns each station/component to every candidate mechanism before its misfit is calculated. It evaluates exact signed normalized correlation at every allowed lag on fixed observed support. Positive shifts delay a zero-padded synthetic; observations are never shifted, samples never wrap, and every lag uses the same observed energy and sample count. The default maximum shift is `30 s`. The solver reduces already filtered waveforms to a safe common fitting rate (default `1 Hz`) before evaluating the grid, and stores the preferred per-trace shifts and correlations in `results.json`.
+For Rayleigh Z and Love T, the default `waveform_xcorr` option independently aligns each station/component to every candidate mechanism before its misfit is calculated. It evaluates exact signed normalized correlation at every allowed lag on fixed observed support. Positive shifts delay a zero-padded synthetic; observations are never shifted, samples never wrap, and every lag uses the same observed energy and sample count. The default maximum surface-wave shift is `20 s`. The solver resamples already filtered waveforms to the same safe fitting rate for every record (default `1 Hz`, increased for shorter-period bands, including optional P windows), and stores the preferred per-trace shifts and correlations in `results.json`.
 
 ### Spectral Grid Objectives
 
@@ -133,6 +129,26 @@ The **Inversion Search / Alignment** panel has a **Grid misfit** selector:
 For spectral terms, PyFocal removes the copied-window mean, applies a configurable 5% cosine taper by default, takes the FFT inside the already selected phase band, and uses log-frequency weighting by default. It does not normalize individual traces, so the selected station/component weighting and relative amplitudes remain part of the inversion. Results store `misfit_objective` plus separate `waveform_variance_reduction` and `spectral_variance_reduction` values for each retained solution.
 
 An amplitude-only objective cannot distinguish a global synthetic sign reversal, so it can retain a P/T-flipped double-couple ambiguity. Use the hybrid objective or add reviewed P polarities/picks when waveform polarity is important.
+
+For a fixed-depth DC grid search, `extra_options.polarity_observations_path`
+can point to a JSON array of `PolarityObservation` records (station, azimuth,
+TauP-style takeoff angle from downward vertical, signed polarity score, and
+optional phase probability/pick metadata). The optional
+`polarity_maximum_mismatches` defaults to zero. This restricts the waveform
+search to mechanisms satisfying the first motions; it does not add polarity
+scores to waveform VR. Nodal predictions count as disagreements. Duplicate
+station picks, empty constraints, and a constraint incompatible with the whole
+grid fail explicitly. Depth searches require newly calculated takeoff angles
+and are not supported with a single fixed-angle polarity file. P onset-time
+picks alone are not polarity measurements.
+
+Set `polarity_objective_mode` to `weighted` for a combined waveform/polarity
+objective instead of a hard constraint. `polarity_objective_weight` defaults
+to `0.5`: the score is `(1-w) * normalized_waveform_SSE + w * polarity_misfit`.
+Polarity mismatch is weighted by `abs(score) * phase_probability`, with half
+penalty for nodal predictions. Results retain actual waveform VR separately
+from `joint_misfit`/`objective_reduction`. This option requires waveform grid
+misfit; it is not silently combined with the spectral objective.
 
 PyFocal saves the results at:
 
@@ -166,7 +182,11 @@ Project manifests are lightweight, versioned JSON files named
 `project.pyfocal.json`. They reference existing waveform, window, configuration,
 result, path-model, and appraisal files rather than copying large data. Paths
 are stored relative to the manifest when possible, so moving the complete event
-directory preserves the project.
+directory preserves the project. To rebuild synthetics on another machine,
+copy the same external model or database separately and update its location
+in the saved inversion’s `config.json` under `extra_options`. Check the
+path-model cache setting there as well. Saved summaries and observation
+windows can be viewed without rebuilding synthetics.
 
 Opening a project restores the Event Selection display, Data Selection
 checkboxes, Inversion Setup controls, saved solution summary, and windowed
@@ -261,6 +281,12 @@ This is an Mwr-style regional data-vector option, not a bit-for-bit reproduction
 
 Select `least_squares` in **4) Inversion** to solve a full six-component moment tensor. PyFocal derives one envelope-correlation lag per station from a saved solution when available, applies the same fixed-support lag to the regional/surface Green's-function columns, applies the selected trace weights to both `G` and `d`, then solves the column-scaled `Gm=d` system with NumPy SVD least squares. This remains a one-step linearized diagnostic; damping, source-time-function inversion, and deviatoric/double-couple constraints are not yet implemented.
 
+For included P windows, use `phase_pick_anchored` or `none`, or supply fixed
+shifts through the aligned full-MT appraisal workflow. Standalone direct least
+squares rejects `shared_waveform_xcorr` rather than silently leaving P unshifted;
+candidate-dependent cross-correlation is supported by grid search, not a single
+linear solve.
+
 ## Default directory structure
 
 In a source checkout, the canonical run root is
@@ -297,18 +323,62 @@ pyfocal_runs/
 - Optional dependencies are loaded lazily, with clear user messages if missing.
 - Inversion configuration, QC metrics, weights, lag convention, and selected shifts are serialized for reproducibility.
 
-Run the portable tests with:
+The repository includes a GitHub Actions workflow for Linux, macOS, and Windows,
+with the optional PyFK build on Linux and macOS. From a clone, run the regression suite in your active environment with
 
 ```bash
-MPLCONFIGDIR=/tmp/pyfocal_mpl PYTHONDONTWRITEBYTECODE=1 \
-  .condaenv/bin/python -m unittest discover -s tests -v
+python -m pip install -e ".[test,seismic,maps,tomography]"
+python -m pytest -q tests
 ```
 
-To include the independent real-database azimuth regression:
+Install the vendored PyFK package to exercise the optional FK checks. To include
+the independent real-database azimuth regression, set
+`PYFOCAL_TEST_INSTASEIS_DB` to the directory containing a backward database.
+
+## Polarity Validation
+
+P first-motion inversions use confidence-weighted sign likelihoods and TauP
+takeoff angles measured from the downward vertical. Zero-confidence observations
+are ignored. Refinement retains the complete coarse grid; solution counts are
+grid-dependent diagnostics, not posterior probabilities or unique mechanisms.
+
+`scripts/validate_polarity_skhash.py` independently compares radiation signs and
+accepted solution families with [SKHASH](https://pypi.org/project/SKHASH/).
+SKHASH 1.1.5 requires NumPy below 2, so keep it separate from the GUI/PyFK
+environment:
 
 ```bash
-MPLCONFIGDIR=/tmp/pyfocal_mpl XDG_CACHE_HOME=/tmp \
-NUMBA_CACHE_DIR=/tmp/pyfocal_numba \
-PYFOCAL_TEST_INSTASEIS_DB=/path/to/backward/database \
-  .condaenv/bin/python -m unittest discover -s tests -v
+python -m venv --system-site-packages .cache/skhash-env
+.cache/skhash-env/bin/python -m pip install "SKHASH==1.1.5"
+.cache/skhash-env/bin/python scripts/validate_polarity_skhash.py \
+  --output-dir pyfocal_runs/validation/skhash \
+  /path/to/accepted_polarities.json
 ```
+
+Omit the input path to run just the synthetic controls. The script also checks
+an existing sibling `results.json` without changing it, saves native SKHASH
+control/input/output files, and exits unsuccessfully if a comparison fails.
+It uses `flip_takeoff=True` to convert TauP angles to SKHASH's upward-vertical
+convention. Its deterministic diagnostic settings relax gap screening to compare
+sparse inputs; they must not be mistaken for a normal SKHASH quality-controlled
+production run. Preferred/averaged mechanisms need not be identical when several
+mechanisms fit the same signs.
+
+See [the September 2026 audit](docs/AUDIT_2026-09-30.md) for corrected issues,
+the real-event comparisons, and remaining limitations. All validation outputs,
+local waveform runs, and environments remain excluded from Git.
+
+## EUS-DGR-2022 Path Models
+
+PyFK also supports `eus_dgr_2022_path_average` using the optional EarthScope
+EUS-DGR-2022 NetCDF model. Install `.[tomography]`, then run
+`python scripts/download_eus_dgr.py` to place a checksum-verified release in the
+user cache. In Inversion Setup, choose PyFK, the EUS model mode, and a deep
+continuation `.nd` file. The NetCDF path is discovered automatically or can be
+set explicitly. Existing fixed and CRUST1.0 modes are unchanged.
+
+See [model provenance and approximation details](models/tomography/eus_dgr_2022/README.md)
+for units, resolution, and attenuation assumptions.
+
+The [Marine IGUANA OBS example](docs/marine_iguana_obs_workflow.md) downloads
+its inputs on demand and demonstrates the experimental noise-correction workflow.

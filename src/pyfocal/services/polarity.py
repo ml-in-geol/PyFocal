@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import math
 from typing import Any, Iterable
 
 
@@ -31,9 +32,29 @@ class PolarityObservation:
     snr: float | None = None
     channel: str | None = None
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.station, str) or not self.station.strip():
+            raise PolarityInversionError("A polarity observation needs a station identifier.")
+        for name in (
+            "azimuth_deg", "takeoff_angle_deg", "polarity_score", "phase_probability"
+        ):
+            try:
+                value = float(getattr(self, name))
+            except (TypeError, ValueError) as exc:
+                raise PolarityInversionError(f"{name} must be numeric for {self.station}.") from exc
+            if not math.isfinite(value):
+                raise PolarityInversionError(f"{name} must be finite for {self.station}.")
+            object.__setattr__(self, name, value)
+        if not 0.0 <= self.takeoff_angle_deg <= 180.0:
+            raise PolarityInversionError("Takeoff angles must lie in [0, 180] degrees.")
+        if not -1.0 <= self.polarity_score <= 1.0:
+            raise PolarityInversionError("Polarity scores must lie in [-1, 1].")
+        if not 0.0 <= self.phase_probability <= 1.0:
+            raise PolarityInversionError("Phase probabilities must lie in [0, 1].")
+
     @property
     def sign(self) -> int:
-        return 1 if self.polarity_score >= 0.0 else -1
+        return 0 if self.polarity_score == 0.0 else (1 if self.polarity_score > 0.0 else -1)
 
     @property
     def confidence(self) -> float:
@@ -59,9 +80,9 @@ def double_couple_coefficients_rtp(
     """
     import numpy as np
 
-    strike = np.deg2rad(float(strike_deg))
-    dip = np.deg2rad(float(dip_deg))
-    rake = np.deg2rad(float(rake_deg))
+    strike = np.deg2rad(np.asarray(strike_deg, dtype=float))
+    dip = np.deg2rad(np.asarray(dip_deg, dtype=float))
+    rake = np.deg2rad(np.asarray(rake_deg, dtype=float))
     mtt = (
         -np.sin(dip) * np.cos(rake) * np.sin(2.0 * strike)
         - np.sin(2.0 * dip) * np.sin(strike) ** 2 * np.sin(rake)
@@ -159,6 +180,8 @@ def predicted_first_motion(
 
 
 def _grid_values(start: float, stop: float, step: float, *, endpoint: bool):
+    if not math.isfinite(step) or step <= 0.0:
+        raise PolarityInversionError("Grid steps must be finite and positive.")
     values: list[float] = []
     current = float(start)
     limit = float(stop) + (1.0e-8 if endpoint else -1.0e-8)
@@ -171,10 +194,8 @@ def _grid_values(start: float, stop: float, step: float, *, endpoint: bool):
 
 
 def _candidate_arrays(points, observations, np):
-    coefficients = np.asarray(
-        [double_couple_coefficients_rtp(*point) for point in points],
-        dtype=float,
-    )
+    coordinates = np.asarray(points, dtype=float).reshape(-1, 3)
+    coefficients = double_couple_coefficients_rtp(*coordinates.T).T
     rays = np.asarray(
         [
             ray_vector_rtp(item.azimuth_deg, item.takeoff_angle_deg)
@@ -239,6 +260,137 @@ def _score_candidates(amplitudes, observations, np, nodal_tolerance):
     )
 
 
+def constrain_waveform_candidates(
+    candidates: list[dict[str, Any]],
+    observations: Iterable[PolarityObservation],
+    *,
+    maximum_mismatches: int = 0,
+    nodal_tolerance: float = 1.0e-6,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Keep waveform DC candidates consistent with independent first motions.
+
+    This is a feasibility constraint, not an extra contribution to waveform
+    VR. Nodal predictions count as disagreements; uninformative picks do not.
+    Even one trusted pick can distinguish a DC from its sign-reversed tensor,
+    although that does not uniquely constrain the mechanism.
+    """
+    import numpy as np
+
+    supplied = list(observations)
+    items = [item for item in supplied if item.effective_score != 0.0]
+    if not items:
+        raise PolarityInversionError("No informative polarity constraints were supplied.")
+    if len({item.station for item in items}) != len(items):
+        raise PolarityInversionError("Use only one polarity observation per station.")
+    if (
+        isinstance(maximum_mismatches, bool)
+        or not isinstance(maximum_mismatches, int)
+        or not 0 <= maximum_mismatches < len(items)
+    ):
+        raise PolarityInversionError("Maximum mismatches must be an integer smaller than the pick count.")
+    if not math.isfinite(nodal_tolerance) or not 0.0 <= nodal_tolerance < 1.0:
+        raise PolarityInversionError("Nodal tolerance must lie in [0, 1).")
+    if not candidates:
+        raise PolarityInversionError("No waveform candidates were supplied.")
+    points = [(item["strike_deg"], item["dip_deg"], item["rake_deg"]) for item in candidates]
+    amplitudes, _ = _candidate_arrays(points, items, np)
+    nll, agreement, counts, nodal_counts, signs = _score_candidates(
+        amplitudes, items, np, nodal_tolerance
+    )
+    retained = []
+    for index, candidate in enumerate(candidates):
+        if len(items) - int(counts[index]) > maximum_mismatches:
+            continue
+        retained.append({
+            **candidate,
+            "polarity": {
+                "agreement_count": int(counts[index]),
+                "observation_count": len(items),
+                "weighted_agreement_fraction": float(agreement[index]),
+                "negative_log_likelihood": float(nll[index]),
+                "nodal_count": int(nodal_counts[index]),
+            },
+        })
+    if not retained:
+        raise PolarityInversionError("No waveform-grid mechanism satisfies the supplied polarity constraints.")
+    rank_key = lambda item: (
+        -item.get("objective_reduction", item["variance_reduction"]),
+        item["sum_squared_residual"],
+    )
+    best = min(retained, key=rank_key)
+    best_index = points.index((best["strike_deg"], best["dip_deg"], best["rake_deg"]))
+    predictions = [{
+        **asdict(item),
+        "observed_sign": item.sign,
+        "predicted_sign": int(signs[best_index, index]),
+        "predicted_amplitude": float(amplitudes[best_index, index]),
+        "matched": bool(signs[best_index, index] == item.sign),
+    } for index, item in enumerate(items)]
+    return retained, {
+        "mode": "hard_first_motion_constraint",
+        "maximum_mismatches": maximum_mismatches,
+        "nodal_tolerance": float(nodal_tolerance),
+        "observation_count": len(items),
+        "ignored_uninformative_observation_count": len(supplied) - len(items),
+        "unconstrained_candidate_count": len(candidates),
+        "consistent_candidate_count": len(retained),
+        "unconstrained_best_solution": min(candidates, key=rank_key),
+        "best_predictions": predictions,
+        "metric": "Waveform VR is unchanged; polarities restrict the feasible mechanisms.",
+    }
+
+
+def weight_waveform_polarity_candidates(
+    candidates: list[dict[str, Any]],
+    observations: Iterable[PolarityObservation],
+    *,
+    polarity_weight: float = 0.5,
+    nodal_tolerance: float = 1.0e-6,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Combine normalized waveform SSE with confidence-weighted P mismatch.
+
+    Confidence is abs(polarity score) times P-phase probability. A nodal
+    prediction gets half the penalty of a wrong sign. Waveform VR is retained
+    separately, and polarity does not affect positive scalar-moment profiling.
+    """
+    import numpy as np
+
+    items = [item for item in observations if item.effective_score != 0.0]
+    if not candidates or not items:
+        raise PolarityInversionError("Waveform candidates and informative P polarities are required.")
+    if len({item.station for item in items}) != len(items):
+        raise PolarityInversionError("Use only one polarity observation per station.")
+    if not math.isfinite(polarity_weight) or not 0.0 <= polarity_weight <= 1.0:
+        raise PolarityInversionError("Polarity objective weight must lie in [0, 1].")
+    if not math.isfinite(nodal_tolerance) or not 0.0 <= nodal_tolerance < 1.0:
+        raise PolarityInversionError("Nodal tolerance must lie in [0, 1).")
+    points = [(item["strike_deg"], item["dip_deg"], item["rake_deg"]) for item in candidates]
+    amplitudes, _ = _candidate_arrays(points, items, np)
+    nll, agreement, counts, nodal_counts, signs = _score_candidates(amplitudes, items, np, nodal_tolerance)
+    observed = np.asarray([item.sign for item in items])
+    weights = np.asarray([abs(item.effective_score) for item in items])
+    mismatch = (0.5*(1.0-signs*observed)) @ weights / weights.sum()
+    scored = []
+    for index, item in enumerate(candidates):
+        waveform_vr = float(item.get("waveform_variance_reduction", item["variance_reduction"]))
+        objective = (1.0-polarity_weight)*(1.0-waveform_vr)+polarity_weight*float(mismatch[index])
+        scored.append({**item, "waveform_variance_reduction": waveform_vr,
+            "joint_misfit": float(objective), "objective_reduction": 1.0-float(objective),
+            "polarity_misfit": float(mismatch[index]),
+            "polarity": {"agreement_count": int(counts[index]), "observation_count": len(items),
+                "weighted_agreement_fraction": float(agreement[index]), "negative_log_likelihood": float(nll[index]),
+                "nodal_count": int(nodal_counts[index])}})
+    best_index = min(range(len(scored)), key=lambda index: (-scored[index]["objective_reduction"],
+                                                            scored[index]["sum_squared_residual"]))
+    return scored, {"mode": "weighted_waveform_polarity", "polarity_weight": polarity_weight,
+        "waveform_weight": 1.0-polarity_weight, "observation_count": len(items),
+        "confidence_weight": "abs(polarity_score) * phase_probability", "nodal_mismatch_penalty": 0.5,
+        "metric": "J=(1-w)*(SSE/data_energy)+w*confidence_weighted_polarity_mismatch; waveform VR remains separate.",
+        "best_predictions": [{**asdict(item), "observed_sign": item.sign,
+            "predicted_sign": int(signs[best_index, index]), "predicted_amplitude": float(amplitudes[best_index, index]),
+            "matched": bool(signs[best_index, index] == item.sign)} for index, item in enumerate(items)]}
+
+
 def _solution_payload(
     point,
     coefficient,
@@ -286,13 +438,28 @@ def grid_search_polarities(
     """
     import numpy as np
 
-    items = list(observations)
+    supplied = list(observations)
+    items = [item for item in supplied if item.effective_score != 0.0]
     if len(items) < 4:
         raise PolarityInversionError(
-            "At least four accepted first-motion observations are required."
+            "At least four informative first-motion observations are required."
         )
-    if strike_step_deg <= 0.0 or dip_step_deg <= 0.0 or rake_step_deg <= 0.0:
-        raise PolarityInversionError("Grid steps must be positive.")
+    for step in (strike_step_deg, dip_step_deg, rake_step_deg):
+        if not math.isfinite(step) or step <= 0.0:
+            raise PolarityInversionError("Grid steps must be finite and positive.")
+    if refine_step_deg is not None and (
+        not math.isfinite(refine_step_deg) or refine_step_deg <= 0.0
+    ):
+        raise PolarityInversionError("Refinement steps must be finite and positive.")
+    if not math.isfinite(refine_half_width_deg) or refine_half_width_deg < 0.0:
+        raise PolarityInversionError("Refinement half width must be finite and nonnegative.")
+    if not math.isfinite(nodal_tolerance) or not 0.0 <= nodal_tolerance < 1.0:
+        raise PolarityInversionError("Nodal tolerance must lie in [0, 1).")
+    if refine_seed_count < 1 or top_n < 1:
+        raise PolarityInversionError("Seed and result counts must be positive.")
+    stations = [item.station for item in items]
+    if len(set(stations)) != len(stations):
+        raise PolarityInversionError("Use only one polarity observation per station.")
 
     points = [
         (strike, dip, rake)
@@ -315,6 +482,8 @@ def grid_search_polarities(
             scored[0],
         )
     )
+    coarse_candidate_count = len(points)
+    refined_candidate_count = 0
 
     if refine_step_deg is not None and 0.0 < refine_step_deg < max(
         strike_step_deg,
@@ -322,14 +491,19 @@ def grid_search_polarities(
         rake_step_deg,
     ):
         refined: set[tuple[float, float, float]] = set()
-        half_width = max(float(refine_step_deg), float(refine_half_width_deg))
+        half_width = float(refine_half_width_deg)
         offsets = _grid_values(
             -half_width,
             half_width,
             float(refine_step_deg),
             endpoint=True,
         )
-        for seed_index in order[: max(1, int(refine_seed_count))]:
+        # Tied polarity fits can occupy disconnected regions. Spread seeds over
+        # the best likelihood plateau rather than refining only its first corner.
+        tied = order[np.isclose(scored[0][order], scored[0][order[0]], atol=1.0e-10, rtol=0.0)]
+        seed_count = min(int(refine_seed_count), len(tied))
+        seed_indices = tied[np.linspace(0, len(tied) - 1, seed_count, dtype=int)]
+        for seed_index in seed_indices:
             strike, dip, rake = points[int(seed_index)]
             for strike_offset in offsets:
                 for dip_offset in offsets:
@@ -348,7 +522,7 @@ def grid_search_polarities(
                                 ),
                             )
                         )
-        refined_points = sorted(refined)
+        refined_points = sorted(refined.difference(points))
         refined_amplitudes, refined_coefficients = _candidate_arrays(
             refined_points,
             items,
@@ -360,19 +534,16 @@ def grid_search_polarities(
             np,
             nodal_tolerance,
         )
-        refined_order = np.lexsort(
-            (
-                refined_scored[3],
-                -refined_scored[2],
-                -refined_scored[1],
-                refined_scored[0],
-            )
+        # Keep the complete global search for rankings and nonuniqueness counts.
+        refined_candidate_count = len(refined_points)
+        points.extend(refined_points)
+        amplitudes = np.concatenate((amplitudes, refined_amplitudes), axis=0)
+        coefficients = np.concatenate((coefficients, refined_coefficients), axis=0)
+        scored = tuple(
+            np.concatenate((coarse, fine), axis=0)
+            for coarse, fine in zip(scored, refined_scored)
         )
-        points = refined_points
-        amplitudes = refined_amplitudes
-        coefficients = refined_coefficients
-        scored = refined_scored
-        order = refined_order
+        order = np.lexsort((scored[3], -scored[2], -scored[1], scored[0]))
 
     keep = order[: max(1, min(int(top_n), len(order)))]
     top_solutions = [
@@ -403,14 +574,18 @@ def grid_search_polarities(
     best_nll = float(scored[0][best_index])
     acceptable_indices = np.flatnonzero(scored[0] <= best_nll + 2.0)
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "method": "phase_probability_weighted_p_first_motion_grid",
         "best_solution": top_solutions[0],
         "top_solutions": top_solutions,
         "best_predictions": best_predictions,
         "observation_count": len(items),
+        "ignored_uninformative_observation_count": len(supplied) - len(items),
         "evaluated_candidate_count": int(len(points)),
+        "coarse_candidate_count": coarse_candidate_count,
+        "refined_candidate_count": refined_candidate_count,
         "acceptable_solution_count_delta_nll_2": int(len(acceptable_indices)),
+        "acceptable_solution_count_is_grid_dependent": True,
         "search": {
             "strike_step_deg": float(strike_step_deg),
             "dip_step_deg": float(dip_step_deg),

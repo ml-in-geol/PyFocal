@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 from pyfocal.gui.defaults import GUIPathDefaults, discover_gui_path_defaults
 from pyfocal.gui.state import AppState
@@ -64,6 +66,53 @@ class GUIStateTests(unittest.TestCase):
                 state.inversion_dir,
                 (state.event_root / "inversion" / "named").resolve(),
             )
+
+    def test_loading_older_project_resets_omitted_form_options(self) -> None:
+        try:
+            import tkinter as tk
+            from tkinter import ttk
+        except ImportError as exc:
+            self.skipTest(str(exc))
+        from pyfocal.gui.inversion_tab import InversionSetupSubtab
+        from pyfocal.services.inversion import InversionEngine
+
+        # Real Tk variables with an in-memory Tcl interpreter need no display.
+        interpreter = tk.Tcl()
+        string_var, boolean_var = tk.StringVar, tk.BooleanVar
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with (
+                mock.patch.object(ttk.Frame, "__init__", return_value=None),
+                mock.patch.object(InversionSetupSubtab, "rowconfigure"),
+                mock.patch.object(InversionSetupSubtab, "columnconfigure"),
+                mock.patch("pyfocal.gui.inversion_tab.ttk"),
+                mock.patch.object(tk, "Canvas"),
+                mock.patch.object(tk, "StringVar", side_effect=lambda **kw: string_var(interpreter, **kw)),
+                mock.patch.object(tk, "BooleanVar", side_effect=lambda **kw: boolean_var(interpreter, **kw)),
+            ):
+                form = InversionSetupSubtab(None, AppState(paths=self._paths(root)), InversionEngine())
+
+            path = root / "config.json"
+            first = {"method": "least_squares", "extra_options": {
+                "grid_search_depth": True, "p_period_range_s": "2-5", "custom_option": "first"
+            }}
+            path.write_text(json.dumps(first), encoding="utf-8")
+            self.assertTrue(form.load_saved_config(root))
+            self.assertTrue(form.grid_depth_search_var.get())
+            self.assertEqual(form.p_period_var.get(), "2-5")
+
+            path.write_text('{"extra_options": {"regional_reference_velocity_km_s": "3.2"}}', encoding="utf-8")
+            self.assertTrue(form.load_saved_config(root))
+            self.assertEqual(form.method_var.get(), "grid_search")
+            self.assertFalse(form.grid_depth_search_var.get())
+            self.assertEqual(form.p_period_var.get(), "10-30")
+            self.assertEqual(form.regional_rayleigh_velocity_var.get(), "3.2")
+            self.assertEqual(form.regional_love_velocity_var.get(), "3.2")
+            self.assertNotIn("custom_option", form._loaded_extra_options)
+
+            self.assertFalse(form.load_saved_config(None))
+            self.assertEqual(form.regional_love_velocity_var.get(), "3.6")
+            self.assertEqual(form._loaded_extra_options, {})
 
     def test_packaged_pyfk_default_is_readable(self) -> None:
         path = discover_gui_path_defaults().pyfk_model

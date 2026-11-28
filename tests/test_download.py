@@ -58,20 +58,28 @@ class DownloadTests(unittest.TestCase):
             self.assertEqual(raw.read_text(encoding="utf-8"), "old raw")
             self.assertEqual(processed.read_text(encoding="utf-8"), "old sac")
 
-    def test_successful_replacement_removes_only_old_sac_products(self) -> None:
+    def test_successful_replacement_archives_only_old_sac_products(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary) / "processed"
-            directory.mkdir()
+            waveforms = Path(temporary) / "waveforms"
+            directory = waveforms / "processed"
+            directory.mkdir(parents=True)
             (directory / "old.sac").write_text("old", encoding="utf-8")
             (directory / "upper.SAC").write_text("old", encoding="utf-8")
             keep = directory / "notes.txt"
             keep.write_text("keep", encoding="utf-8")
+            staging = waveforms / ".download-staging-test"
+            (staging / "raw").mkdir(parents=True)
+            (staging / "processed").mkdir()
+            (staging / "processed" / "new.sac").write_text("new", encoding="utf-8")
 
-            removed = WaveformDownloader._reset_processed_sac(directory)
+            archive = WaveformDownloader._promote_download(staging, waveforms)
 
-            self.assertEqual(removed, 2)
+            self.assertIsNotNone(archive)
+            self.assertEqual((archive / "processed" / "old.sac").read_text(), "old")
+            self.assertEqual((archive / "processed" / "upper.SAC").read_text(), "old")
             self.assertFalse((directory / "old.sac").exists())
             self.assertFalse((directory / "upper.SAC").exists())
+            self.assertEqual((directory / "new.sac").read_text(), "new")
             self.assertEqual(keep.read_text(encoding="utf-8"), "keep")
 
 

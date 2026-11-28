@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "PyFocal Contributors" }]
 dependencies = [
+  "numpy>=1.24",
   "requests>=2.31",
 ]
 
@@ -17,11 +18,18 @@ dependencies = [
 seismic = [
   "obspy>=1.4",
   "instaseis>=1.4",
-  "numpy>=1.24",
+  "scipy>=1.10",
 ]
 maps = [
   "matplotlib>=3.8",
   "cartopy>=0.23",
+]
+test = [
+  "pytest>=8",
+  "obspy>=1.4",
+]
+tomography = [
+  "h5py>=3.8",
 ]
 
 [project.scripts]
@@ -29,9 +37,8 @@ pyfocal = "pyfocal.app:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
-
-[tool.setuptools.packages.find]
-where = ["src"]
+include-package-data = false
+packages = ["pyfocal", "pyfocal.gui", "pyfocal.models", "pyfocal.services", "pyfocal.utils"]
 
 [tool.setuptools.package-data]
-pyfocal = ["data/velocity/*.nd"]
+pyfocal = ["data/velocity/crust1_cus_mean.nd"]

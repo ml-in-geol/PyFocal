@@ -12,6 +12,7 @@ from obspy import Stream, Trace, UTCDateTime
 
 from pyfocal.services.forward import (
     ForwardModelError,
+    InstaseisForwardSolver,
     PyFKForwardSolver,
     load_pyfk_model,
 )
@@ -34,6 +35,40 @@ class _FakeConfig:
 
 
 class ForwardModelTests(unittest.TestCase):
+    def test_instaseis_retries_only_the_known_numba_cache_error(self) -> None:
+        database = mock.Mock()
+        expected = object()
+        database.get_greens_function.side_effect = [
+            ReferenceError("underlying object has vanished"), expected,
+        ]
+        solver = InstaseisForwardSolver(database, Path("database"))
+        result = solver.get_greens_function(
+            epicentral_distance_in_degree=.3, source_depth_in_m=18600,
+            origin_time=UTCDateTime(0), kind="velocity")
+        self.assertIs(result, expected)
+        self.assertEqual(database.get_greens_function.call_count, 2)
+        self.assertEqual(*database.get_greens_function.call_args_list)
+
+    def test_instaseis_does_not_hide_other_reference_errors(self) -> None:
+        database = mock.Mock()
+        database.get_greens_function.side_effect = ReferenceError("closed database")
+        solver = InstaseisForwardSolver(database, Path("database"))
+        with self.assertRaisesRegex(ReferenceError, "closed database"):
+            solver.get_greens_function(epicentral_distance_in_degree=.3,
+                                      source_depth_in_m=18600,
+                                      origin_time=UTCDateTime(0), kind="velocity")
+        self.assertEqual(database.get_greens_function.call_count, 1)
+
+    def test_instaseis_cache_retry_is_bounded(self) -> None:
+        database = mock.Mock()
+        database.get_greens_function.side_effect = ReferenceError("underlying object has vanished")
+        solver = InstaseisForwardSolver(database, Path("database"))
+        with self.assertRaisesRegex(ReferenceError, "underlying object has vanished"):
+            solver.get_greens_function(epicentral_distance_in_degree=.3,
+                                      source_depth_in_m=18600,
+                                      origin_time=UTCDateTime(0), kind="velocity")
+        self.assertEqual(database.get_greens_function.call_count, 2)
+
     def test_pyfk_background_import_error_is_actionable(self) -> None:
         real_import = __import__
 

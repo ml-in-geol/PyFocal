@@ -57,7 +57,7 @@ class GeoMapPanel(ttk.Frame):
             ttk.Label(
                 self,
                 text=(
-                    "Cartopy map backend unavailable. Install map dependencies: pip install -e .[maps].\n"
+                    "Cartopy map backend unavailable. Install PyFocal with the maps extra.\n"
                     f"Reason: {exc}"
                 ),
                 justify=tk.LEFT,
@@ -164,10 +164,21 @@ class GeoMapPanel(ttk.Frame):
             min(90.0, max_lat + lat_pad),
         )
 
+    def _add_map_feature(self, feature, scale, **style):
+        # Cartopy normally fetches geometry during canvas.draw(), outside the
+        # layer's error handler. Resolve it here so offline maps still render.
+        fixed = feature.with_scale(scale)
+        try:
+            fixed.geometries()
+        except Exception as exc:
+            self.info_var.set(f"Map layer {fixed.name} ({scale}) unavailable: {exc}")
+            return None
+        return self.ax.add_feature(fixed, **style)
+
     def _draw_basemap(self) -> None:
-        self.ax.add_feature(self.cfeature.LAND, facecolor="#f2f5f7", zorder=0)
-        self.ax.add_feature(self.cfeature.OCEAN, facecolor="#e8f1f7", zorder=0)
-        self.ax.coastlines(resolution="110m", linewidth=0.8, color="#455a64", zorder=1)
+        self._add_map_feature(self.cfeature.LAND, "110m", facecolor="#f2f5f7", zorder=0)
+        self._add_map_feature(self.cfeature.OCEAN, "110m", facecolor="#e8f1f7", zorder=0)
+        self._add_map_feature(self.cfeature.COASTLINE, "110m", linewidth=0.8, edgecolor="#455a64", zorder=1)
         self.ax.gridlines(draw_labels=False, linewidth=0.4, color="#b8c4cc", alpha=0.8, linestyle="--", zorder=0)
 
     def _on_draw(self, _: object) -> None:
@@ -206,42 +217,19 @@ class GeoMapPanel(ttk.Frame):
             self.canvas.draw_idle()
             return
 
-        try:
-            self._detail_artists.extend(
-                [
-                    self.ax.add_feature(
-                        self.cfeature.COASTLINE.with_scale(resolution),
-                        linewidth=0.65,
-                        edgecolor="#37474f",
-                        zorder=1.4,
-                    ),
-                    self.ax.add_feature(
-                        self.cfeature.BORDERS.with_scale(resolution),
-                        linewidth=0.55,
-                        edgecolor="#64727b",
-                        zorder=1.5,
-                    ),
-                    self.ax.add_feature(
-                        self.cfeature.STATES.with_scale(resolution),
-                        linewidth=0.45 if level == "regional" else 0.6,
-                        edgecolor="#87949c",
-                        linestyle=":",
-                        zorder=1.6,
-                    ),
-                ]
-            )
-            if level == "local":
-                self._detail_artists.append(
-                    self.ax.add_feature(
-                        self.cfeature.LAKES.with_scale(resolution),
-                        facecolor="#e8f1f7",
-                        edgecolor="#78909c",
-                        linewidth=0.45,
-                        zorder=1.3,
-                    )
-                )
-        except Exception as exc:
-            self.info_var.set(f"Detailed map features unavailable: {exc}")
+        layers = [
+            (self.cfeature.COASTLINE, dict(linewidth=0.65, edgecolor="#37474f", zorder=1.4)),
+            (self.cfeature.BORDERS, dict(linewidth=0.55, edgecolor="#64727b", zorder=1.5)),
+            (self.cfeature.STATES, dict(linewidth=0.45 if level == "regional" else 0.6,
+                                        edgecolor="#87949c", linestyle=":", zorder=1.6)),
+        ]
+        if level == "local":
+            layers.append((self.cfeature.LAKES, dict(facecolor="#e8f1f7", edgecolor="#78909c",
+                                                     linewidth=0.45, zorder=1.3)))
+        for feature, style in layers:
+            artist = self._add_map_feature(feature, resolution, **style)
+            if artist is not None:
+                self._detail_artists.append(artist)
         self.canvas.draw_idle()
 
     def _on_box_select(self, click: object, release: object) -> None:
@@ -276,7 +264,11 @@ class GeoMapPanel(ttk.Frame):
 
     def _ensure_plate_boundary_shapefile(self) -> Path | None:
         cache_dir = self._plate_boundary_cache_dir()
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.info_var.set(f"Plate-boundary cache unavailable: {exc}")
+            return None
 
         missing = [name for name in PLATE_BOUNDARY_FILES if not (cache_dir / name).exists()]
         for name in missing:

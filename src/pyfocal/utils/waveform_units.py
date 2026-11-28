@@ -31,6 +31,8 @@ def read_waveform_unit_from_event_root(event_root: Path) -> str | None:
         payload = json.loads(meta.read_text(encoding="utf-8"))
     except Exception:
         return None
+    if not isinstance(payload, dict):
+        return None
     unit = payload.get("response_output")
     if not isinstance(unit, str):
         return None
@@ -60,24 +62,22 @@ def convert_trace_units(tr, from_unit: str, to_unit: str):
         w.differentiate(method="gradient")
     for _ in range(max(-order_delta, 0)):
         w.integrate(method="cumtrapz")
+    if getattr(w.stats, "sac", None) is not None:
+        w.stats.sac.kuser0 = dst
     return w
 
 
 def convert_stream_units(st, from_unit: str, to_unit: str):
-    try:
-        from obspy import Stream
-    except Exception:
-        return st.copy()
-
     src = normalize_waveform_unit(from_unit)
     dst = normalize_waveform_unit(to_unit)
     if src == dst:
         return st.copy()
+    from obspy import Stream
 
     out = Stream()
     for tr in st:
         try:
             out.append(convert_trace_units(tr, src, dst))
-        except Exception:
-            out.append(tr.copy())
+        except Exception as exc:
+            raise ValueError(f"Could not convert {tr.id} from {src} to {dst}: {exc}") from exc
     return out

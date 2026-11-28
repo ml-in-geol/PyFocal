@@ -145,6 +145,10 @@ class WaveformAppraiser:
             request.extra_options.get("waveform_units", "DISP")
         )
         solver = forward_solver or self.engine._open_forward_solver(request)
+        if solution_type == "direct_least_squares":
+            enable_full_mt = getattr(solver, "enable_full_moment_tensor_basis", None)
+            if callable(enable_full_mt):
+                enable_full_mt()
         minimum_distance, maximum_distance = (
             self.engine._inversion_distance_limits(request)
         )
@@ -453,11 +457,7 @@ class WaveformAppraiser:
         phase: str,
         configured_path: Any,
     ) -> Path:
-        path = Path(str(configured_path)).expanduser()
-        if path.is_file():
-            return path
-        fallback = inversion_dir / "windows" / station / f"{phase}.sac"
-        return fallback
+        return self.engine._window_path(inversion_dir, station, phase, configured_path)
 
     def _solution_label(
         self,

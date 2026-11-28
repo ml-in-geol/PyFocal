@@ -1,6 +1,6 @@
 [build-system]
 requires = [
-  "setuptools>=68",
+  "setuptools>=77.0.3",
   "wheel",
   "Cython>=3.0",
   "numpy>=1.24",
@@ -35,5 +35,10 @@ classifiers = [
 [project.urls]
 Upstream = "https://github.com/ziyixi/pyfk"
 
+[tool.setuptools]
+include-package-data = false
+
 [tool.setuptools.packages.find]
-include = ["pyfk*"]
+include = ["pyfk", "pyfk.*"]
+exclude = ["pyfk.tests", "pyfk.tests.*"]
+namespaces = false

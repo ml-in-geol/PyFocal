@@ -4,6 +4,7 @@
 *.swo
 .idea/
 .vscode/
+.ipynb_checkpoints/
 
 # Python environments and packaging
 .condaenv/
@@ -34,6 +35,7 @@ tmp/
 *.log
 
 # Downloaded waveform and station products
+/downloads/
 *.mseed
 *.miniseed
 *.seed
@@ -42,12 +44,23 @@ tmp/
 
 # Large local Green's-function databases and numerical data stores
 models/instaseis/
+crust1.bnds
+crust1.vp
+crust1.vs
+crust1.rho
 *.nc
 *.nc4
 *.h5
 *.hdf5
 *.zarr/
 
+# Local neural-network checkpoints
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+
 # Locally compiled extensions
 *.so
 *.dylib
+*.pyd

@@ -8,6 +8,9 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
+
+from pyfocal.paths import default_cache_root
 
 
 CRUST1_FILENAMES = (
@@ -33,6 +36,15 @@ class PathModelError(RuntimeError):
     """Raised when a station-specific one-dimensional model cannot be built."""
 
 
+def _atomic_write_text(path: Path, text: str, *, encoding: str) -> None:
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_text(text, encoding=encoding)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 @dataclass(frozen=True)
 class PathModel:
     path: Path
@@ -43,25 +55,24 @@ class PathModel:
 
 def discover_crust1_directory(configured_path: str | Path | None = None) -> Path:
     """Locate an unpacked CRUST1.0 directory without bundling the grid."""
-    candidates: list[Path] = []
-    if configured_path:
-        candidates.append(Path(configured_path).expanduser())
-    environment_path = os.environ.get("PYFOCAL_CRUST1_DATA", "").strip()
-    if environment_path:
-        candidates.append(Path(environment_path).expanduser())
+    configured = configured_path or os.environ.get("PYFOCAL_CRUST1_DATA", "").strip()
+    if configured:
+        directory = Path(configured).expanduser()
+        missing = [name for name in CRUST1_FILENAMES if not (directory / name).is_file()]
+        if missing:
+            raise PathModelError(f"Incomplete CRUST1.0 directory {directory}. Missing: {', '.join(missing)}")
+        return directory.resolve()
 
     home = Path.home()
-    candidates.extend(
-        (
-            home / ".cache" / "pyfocal" / "crust1.0",
-            home
-            / "Tools"
-            / "AxiSEM3D"
-            / "examples"
-            / "02_3d_crust_S362ANI_regional"
-            / "crust1.0_raw_data",
-            home / "Tools" / "specfem3d_globe" / "DATA" / "crust1.0",
-        )
+    candidates = (
+        default_cache_root() / "crust1.0",
+        home
+        / "Tools"
+        / "AxiSEM3D"
+        / "examples"
+        / "02_3d_crust_S362ANI_regional"
+        / "crust1.0_raw_data",
+        home / "Tools" / "specfem3d_globe" / "DATA" / "crust1.0",
     )
     for candidate in candidates:
         if all((candidate / filename).is_file() for filename in CRUST1_FILENAMES):
@@ -467,7 +478,7 @@ class Crust1PathModelProvider:
         stem = f"{safe_receiver}_{cache_key[:16]}"
         model_path = self.cache_directory / f"{stem}.nd"
         metadata_path = self.cache_directory / f"{stem}.json"
-        if model_path.is_file() and metadata_path.is_file():
+        if model_path.is_file() and model_path.stat().st_size > 0 and metadata_path.is_file():
             try:
                 metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
                 result = PathModel(model_path, metadata_path, cache_key, metadata)
@@ -569,8 +580,10 @@ class Crust1PathModelProvider:
             )
             for row in rows
         )
-        model_path.write_text("\n".join(model_text) + "\n", encoding="ascii")
-        metadata_path.write_text(
+        # Concurrent depth workers must never see a partially written model.
+        _atomic_write_text(model_path, "\n".join(model_text) + "\n", encoding="ascii")
+        _atomic_write_text(
+            metadata_path,
             json.dumps(metadata, indent=2) + "\n",
             encoding="utf-8",
         )

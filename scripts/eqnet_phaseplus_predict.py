@@ -9,6 +9,9 @@ peak detector, and polarity extraction directly.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.util
+import inspect
 import json
 import os
 import sys
@@ -26,9 +29,18 @@ def _device_name(requested, torch):
     return "cpu"
 
 
-def _predict(args, device_name):
-    sys.path.insert(0, str(args.eqnet_root))
+def _load_checkpoint(path, torch):
+    safe_globals = getattr(getattr(torch, "serialization", None), "safe_globals", None)
+    if not callable(safe_globals) or "weights_only" not in inspect.signature(torch.load).parameters:
+        raise RuntimeError(
+            "Upgrade PyTorch in the EQNet environment to a version supporting "
+            "torch.serialization.safe_globals and torch.load(weights_only=True)."
+        )
+    with safe_globals([Namespace]):
+        return torch.load(str(path), map_location="cpu", weights_only=True)
 
+
+def _predict(args, device_name):
     import pandas as pd
     import torch
     from torch.utils.data import DataLoader
@@ -57,15 +69,7 @@ def _predict(args, device_name):
 
     device = torch.device(device_name)
     model = build_model(backbone="unet", in_channels=1, out_channels=3)
-    try:
-        with torch.serialization.safe_globals([Namespace]):
-            checkpoint = torch.load(
-                str(args.checkpoint),
-                map_location="cpu",
-                weights_only=True,
-            )
-    except TypeError:
-        checkpoint = torch.load(str(args.checkpoint), map_location="cpu")
+    checkpoint = _load_checkpoint(args.checkpoint, torch)
     model.load_state_dict(checkpoint["model"], strict=True)
     model.to(device)
     model.eval()
@@ -133,10 +137,15 @@ def _predict(args, device_name):
         table = table[columns]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     table.to_csv(args.output, index=False)
+    digest = hashlib.sha256()
+    with args.checkpoint.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
     metadata = {
         "model": "EQNet PhaseNet+",
+        "checkpoint_sha256": digest.hexdigest(),
         "checkpoint": str(args.checkpoint.resolve()),
-        "eqnet_root": str(args.eqnet_root.resolve()),
+        "eqnet_root": str(args.eqnet_root) if args.eqnet_root else None,
         "device": str(device),
         "sampling_rate_hz": float(args.sampling_rate),
         "highpass_hz": float(args.highpass_hz),
@@ -154,7 +163,10 @@ def _predict(args, device_name):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--eqnet-root", type=Path, required=True)
+    parser.add_argument(
+        "--eqnet-root", type=Path,
+        help="Optional EQNet source checkout. Uses the installed eqnet package by default.",
+    )
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--data-list", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -168,8 +180,26 @@ def main():
     parser.add_argument("--min-phase-probability", type=float, default=0.1)
     args = parser.parse_args()
 
+    if args.eqnet_root is not None:
+        args.eqnet_root = args.eqnet_root.expanduser().resolve()
+        if not (args.eqnet_root / "eqnet").is_dir():
+            parser.error(f"--eqnet-root must contain the eqnet package: {args.eqnet_root}")
+        sys.path.insert(0, str(args.eqnet_root))
+    if importlib.util.find_spec("eqnet") is None:
+        parser.error(
+            "EQNet is unavailable in this interpreter. Install EQNet or specify its "
+            "checkout with --eqnet-root (PYFOCAL_EQNET_ROOT in PyFocal workflows)."
+        )
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
-    import torch
+    try:
+        import torch
+    except ModuleNotFoundError as exc:
+        if exc.name != "torch":
+            raise
+        parser.error(
+            "PyTorch is required in the EQNet interpreter. Set PYFOCAL_EQNET_PYTHON "
+            "to the Python executable in your EQNet environment."
+        )
 
     device = _device_name(args.device, torch)
     try:

@@ -13,6 +13,8 @@ import numpy as np
 
 from pyfocal.gui.state import AppState
 from pyfocal.models import InversionRequest, SeismicEvent
+from pyfocal.services.path_models import PathModelError
+from pyfocal.services.tomography_models import discover_eus_dgr_model
 from pyfocal.services import (
     InversionEngine,
     PPickStore,
@@ -36,11 +38,6 @@ from pyfocal.utils import (
 def _station_key(tr) -> str:
     loc = tr.stats.location if tr.stats.location else "--"
     return f"{tr.stats.network}.{tr.stats.station}.{loc}"
-
-
-def _trace_key(tr) -> str:
-    loc = tr.stats.location if tr.stats.location else "--"
-    return f"{tr.stats.network}.{tr.stats.station}.{loc}.{tr.stats.channel}"
 
 
 def _trace_distance_deg(tr) -> float:
@@ -121,6 +118,11 @@ class InversionSetupSubtab(ttk.Frame):
         self.on_inversion_complete: Callable[[], None] | None = None
         self._inversion_queue: Queue[object] | None = None
         self._build_form()
+        self._form_defaults = [
+            (variable, variable.get())
+            for name, variable in vars(self).items()
+            if isinstance(variable, tk.Variable) and name != "status_var"
+        ]
 
     def _build_form(self) -> None:
         self.rowconfigure(0, weight=1)
@@ -170,6 +172,11 @@ class InversionSetupSubtab(ttk.Frame):
             )
         )
         self.pyfk_model_mode_var = tk.StringVar(value="fixed")
+        try:
+            eus_dgr_path = str(discover_eus_dgr_model())
+        except PathModelError:
+            eus_dgr_path = ""
+        self.eus_dgr_data_path_var = tk.StringVar(value=eus_dgr_path)
         self.crust1_data_path_var = tk.StringVar(
             value=(
                 str(self.app_state.paths.crust1_directory)
@@ -306,8 +313,8 @@ class InversionSetupSubtab(ttk.Frame):
         ttk.Combobox(
             forward_frame,
             textvariable=self.pyfk_model_mode_var,
-            values=["fixed", "crust1_path_average"],
-            width=22,
+            values=["fixed", "crust1_path_average", "eus_dgr_2022_path_average"],
+            width=29,
             state="readonly",
         ).grid(row=2, column=1, sticky=tk.W, padx=4, pady=4)
         ttk.Label(forward_frame, text="CRUST1.0 data").grid(
@@ -382,6 +389,16 @@ class InversionSetupSubtab(ttk.Frame):
             variable=self.pyfk_flattening_var,
         ).pack(side=tk.LEFT)
 
+        ttk.Label(forward_frame, text="EUS-DGR-2022 NetCDF").grid(
+            row=6, column=0, sticky=tk.W, padx=6, pady=4
+        )
+        ttk.Entry(forward_frame, textvariable=self.eus_dgr_data_path_var, width=65).grid(
+            row=6, column=1, columnspan=3, sticky=tk.W, padx=4, pady=4
+        )
+        ttk.Button(forward_frame, text="Browse", command=self._choose_eus_dgr_data).grid(
+            row=6, column=4, padx=4, pady=4
+        )
+
         ttk.Label(frm, text="Waveform units").grid(row=3, column=0, sticky=tk.W, padx=6, pady=4)
         ttk.Combobox(
             frm,
@@ -395,7 +412,7 @@ class InversionSetupSubtab(ttk.Frame):
         ttk.Combobox(
             frm,
             textvariable=self.phase_tt_var,
-            values=["taup", "user provided"],
+            values=["taup"],
             width=36,
             state="readonly",
         ).grid(row=4, column=1, sticky=tk.W, padx=6, pady=4)
@@ -649,8 +666,7 @@ class InversionSetupSubtab(ttk.Frame):
 
         self.status_var = tk.StringVar(
             value=(
-                "Supports: least_squares, grid_search, bayesian_mcmc. "
-                "Grid search can use Instaseis or a PyFK layered-Earth model."
+                "Choose grid_search for a double couple or least_squares for a full moment tensor."
             )
         )
         ttk.Label(frm, textvariable=self.status_var, wraplength=980).grid(
@@ -683,6 +699,12 @@ class InversionSetupSubtab(ttk.Frame):
         if selected:
             self.crust1_data_path_var.set(selected)
 
+    def _choose_eus_dgr_data(self) -> None:
+        selected = filedialog.askopenfilename(title="Select EUS-DGR-2022 NetCDF model",
+            filetypes=[("NetCDF", "*.nc"), ("All files", "*")])
+        if selected:
+            self.eus_dgr_data_path_var.set(selected)
+
     def _choose_path_cache(self) -> None:
         selected = filedialog.askdirectory(title="Select path-model cache directory")
         if selected:
@@ -691,6 +713,10 @@ class InversionSetupSubtab(ttk.Frame):
     def _run_inversion(self) -> None:
         req = self.build_request()
         if req is None:
+            return
+        if not self.app_state.selected_stations:
+            self.status_var.set("No stations selected. Select data before running an inversion.")
+            messagebox.showinfo("No stations selected", "Select at least one station in Select Data.")
             return
         if self._inversion_queue is not None:
             return
@@ -714,27 +740,31 @@ class InversionSetupSubtab(ttk.Frame):
             except Exception as exc:  # The main thread owns all Tk updates.
                 self._inversion_queue.put(exc)
 
+        workspace = (self.app_state.event_root, self.app_state.inversion_dir, self.app_state.project_file)
         Thread(target=worker, daemon=True).start()
-        self.after(100, self._poll_inversion)
+        self.after(100, self._poll_inversion, workspace)
 
-    def _poll_inversion(self) -> None:
+    def _poll_inversion(self, workspace: tuple[Path | None, Path | None, Path | None]) -> None:
         if self._inversion_queue is None:
             return
         try:
             item = self._inversion_queue.get_nowait()
         except Empty:
-            self.after(100, self._poll_inversion)
+            self.after(100, self._poll_inversion, workspace)
             return
 
         self._inversion_queue = None
         self.run_button.state(["!disabled"])
+        if workspace != (self.app_state.event_root, self.app_state.inversion_dir, self.app_state.project_file):
+            # The completed run belongs to the workspace that started it.
+            return
         if isinstance(item, Exception):
             self.status_var.set(f"[error] {item}")
             messagebox.showerror("Inversion error", str(item))
             return
 
         result = item
-        if result.output_file is not None:
+        if result.status != "error" and result.output_file is not None:
             inversion_dir = result.output_file.parent.resolve()
             self.app_state.set_inversion_dir(inversion_dir)
             project_file = inversion_dir / "project.pyfocal.json"
@@ -745,6 +775,10 @@ class InversionSetupSubtab(ttk.Frame):
             self.on_inversion_complete()
 
     def load_saved_config(self, inversion_dir: Path | None) -> bool:
+        # Older projects may omit fields introduced after they were saved.
+        for variable, default in self._form_defaults:
+            variable.set(default)
+        self._loaded_extra_options = {}
         if inversion_dir is None:
             return False
         config_path = Path(inversion_dir) / "config.json"
@@ -776,6 +810,7 @@ class InversionSetupSubtab(ttk.Frame):
             "pyfk_model_path": self.pyfk_model_path_var,
             "pyfk_model_mode": self.pyfk_model_mode_var,
             "crust1_data_path": self.crust1_data_path_var,
+            "eus_dgr_data_path": self.eus_dgr_data_path_var,
             "pyfk_path_cache_dir": self.pyfk_path_cache_var,
             "pyfk_path_sample_step_km": self.pyfk_path_sample_step_var,
             "pyfk_path_mantle_splice_depth_km": self.pyfk_path_mantle_splice_var,
@@ -866,7 +901,7 @@ class InversionSetupSubtab(ttk.Frame):
             for station in str(options.get("selected_stations", "")).split(",")
             if station.strip()
         }
-        if selected:
+        if "selected_stations" in options:
             self.app_state.selected_stations = selected
         self.app_state.waveform_units = normalize_waveform_unit(
             self.waveform_units_var.get()
@@ -915,6 +950,7 @@ class InversionSetupSubtab(ttk.Frame):
                 "pyfk_model_path": self.pyfk_model_path_var.get().strip(),
                 "pyfk_model_mode": self.pyfk_model_mode_var.get().strip(),
                 "crust1_data_path": self.crust1_data_path_var.get().strip(),
+                "eus_dgr_data_path": self.eus_dgr_data_path_var.get().strip(),
                 "pyfk_path_cache_dir": self.pyfk_path_cache_var.get().strip(),
                 "pyfk_path_sample_step_km": self.pyfk_path_sample_step_var.get().strip(),
                 "pyfk_path_mantle_splice_depth_km": self.pyfk_path_mantle_splice_var.get().strip(),
@@ -998,7 +1034,8 @@ class WaveformSelectionSubtab(ttk.Frame):
         self.station_check_vars: dict[str, tk.BooleanVar] = {}
         self.origin_time_utc = None
         self._taup_model = None
-        self._taup_cache: dict[tuple[float, float], tuple[float | None, float | None]] = {}
+        self._taup_model_name: str | None = None
+        self._taup_cache: dict[tuple[str, float, float], tuple[float | None, float | None]] = {}
         self.loaded_event_root: Path | None = None
 
         self._build_layout()
@@ -1203,7 +1240,11 @@ class WaveformSelectionSubtab(ttk.Frame):
         source = normalize_waveform_unit(self.source_waveform_units)
         if self.source_waveform_units == "COUNTS":
             return self.source_stream.copy()
-        return convert_stream_units(self.source_stream, source, target)
+        try:
+            return convert_stream_units(self.source_stream, source, target)
+        except Exception as exc:
+            self.status_var.set(f"Waveform unit conversion failed: {exc}")
+            return None
 
     def _set_load_status(self) -> None:
         if self.source_stream is None:
@@ -1287,7 +1328,7 @@ class WaveformSelectionSubtab(ttk.Frame):
             self.selected_stations = {
                 key for key in preferred_selection if key in station_keys
             }
-        elif reset_selection or not self.selected_stations:
+        elif reset_selection:
             self.selected_stations = set(station_keys)
         else:
             self.selected_stations = {k for k in self.selected_stations if k in station_keys}
@@ -1837,16 +1878,18 @@ class WaveformSelectionSubtab(ttk.Frame):
 
         if dist_deg is None:
             return None
-        key = (round(depth_km, 3), round(dist_deg, 3))
+        model_name = self.setup_tab.velocity_model_var.get().strip() or "ak135"
+        key = (model_name, round(depth_km, 3), round(dist_deg, 3))
         if key in self._taup_cache:
             return self._taup_cache[key]
 
-        if self._taup_model is None:
+        if self._taup_model is None or self._taup_model_name != model_name:
             try:
                 from obspy.taup import TauPyModel
+                self._taup_model = TauPyModel(model=model_name)
+                self._taup_model_name = model_name
             except Exception:
                 return None
-            self._taup_model = TauPyModel(model="ak135")
 
         try:
             p_arr = self._taup_model.get_travel_times(
@@ -3875,6 +3918,9 @@ class InversionResultsSubtab(ttk.Frame):
         )
 
     def load_saved_results(self) -> None:
+        self.station_windows.clear()
+        for child in self.station_container.winfo_children():
+            child.destroy()
         event_root = self.app_state.event_root
         if event_root is None:
             self.status_var.set("Select or browse an event first.")
@@ -3910,7 +3956,6 @@ class InversionResultsSubtab(ttk.Frame):
             )
             return
 
-        self.station_windows = {}
         for station_dir in sorted(p for p in windows_root.iterdir() if p.is_dir()):
             entries: dict[str, Path] = {}
             for f in station_dir.glob("*.sac"):
@@ -3921,8 +3966,6 @@ class InversionResultsSubtab(ttk.Frame):
         stations = sorted(self.station_windows.keys())
         if not stations:
             self.status_var.set("Windowed results exist but no SAC windows were found.")
-            for child in self.station_container.winfo_children():
-                child.destroy()
             return
 
         self.status_var.set(f"Loaded saved windowed results for {len(stations)} stations.")
@@ -4091,9 +4134,6 @@ class InversionResultsSubtab(ttk.Frame):
             self.result_beachball_canvas.draw_idle()
 
     def _render_station_cards(self) -> None:
-        for child in self.station_container.winfo_children():
-            child.destroy()
-
         try:
             from obspy import read
         except Exception as exc:

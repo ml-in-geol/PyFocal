@@ -9,19 +9,11 @@ import math
 import os
 from pathlib import Path
 
+from pyfocal.gui.defaults import discover_gui_path_defaults
+
 # Avoid a stale Numba cache in locally moved Instaseis installations.
 os.environ.setdefault("NUMBA_DISABLE_JIT", "1")
 
-EVENT_ROOT = Path(
-    "/Users/rossrm/Tools/PyFocal/"
-    "pyfocal_runs/events/20110823T175104_se609212"
-)
-INSTASEIS_DB = Path(
-    "/Users/rossrm/Documents/instaseis_databases/cus_mean_1d_2s_database"
-)
-PYFK_MODEL = Path(
-    "/Users/rossrm/Tools/PyFocal/models/velocity/crust1_cus_mean.nd"
-)
 SLU_STRIKE_DEG = 155.0
 SLU_DIP_DEG = 55.0
 SLU_RAKE_DEG = 25.0
@@ -31,10 +23,24 @@ SLU_ORIGIN_TIME = "2011-08-23T17:51:05+00:00"
 
 
 def parse_args() -> argparse.Namespace:
+    defaults = discover_gui_path_defaults()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--event-root", type=Path, default=EVENT_ROOT)
-    parser.add_argument("--instaseis-db", type=Path, default=INSTASEIS_DB)
-    parser.add_argument("--pyfk-model", type=Path, default=PYFK_MODEL)
+    parser.add_argument(
+        "--event-root", type=Path,
+        default=defaults.runs_root / "events" / "20110823T175104_se609212",
+    )
+    parser.add_argument(
+        "--instaseis-db", type=Path,
+        default=defaults.instaseis_database,
+        required=defaults.instaseis_database is None,
+        help="CUS Instaseis database directory (default: PYFOCAL_INSTASEIS_DB or a discovered database).",
+    )
+    parser.add_argument(
+        "--pyfk-model", type=Path,
+        default=defaults.pyfk_model,
+        required=defaults.pyfk_model is None,
+        help="PyFK continuation model (default: PYFOCAL_PYFK_MODEL or the bundled CUS profile).",
+    )
     parser.add_argument("--period-min-s", type=float, default=10.0)
     parser.add_argument("--period-max-s", type=float, default=30.0)
     parser.add_argument("--duration-s", type=float, default=600.0)

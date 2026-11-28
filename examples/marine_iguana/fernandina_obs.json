@@ -1,0 +1,34 @@
+{
+  "event": {
+    "event_id": "us7000m3wt",
+    "origin_time": "2024-03-02T07:07:08.596Z",
+    "latitude": -0.365195,
+    "longitude": -91.528354,
+    "depth_km": 7.884478,
+    "magnitude": 4.4,
+    "place": "Fernandina, Galapagos",
+    "location_source": "Bell et al. derived local relocation: https://zenodo.org/records/16761239",
+    "origin_source": "https://earthquake.usgs.gov/earthquakes/eventpage/us7000m3wt"
+  },
+  "provider": "https://service.earthscope.org",
+  "network": "3H",
+  "stations": ["G47", "G59", "G31"],
+  "location": "--",
+  "channels": {"Z": "LHZ", "H1": "LH1", "H2": "LH2", "P": "LDG"},
+  "sample_rate": 1.0,
+  "training": ["2024-03-01T12:00:00Z", "2024-03-02T00:00:00Z"],
+  "validation": ["2024-03-02T00:10:00Z", "2024-03-02T06:00:00Z"],
+  "event_context_seconds": [-2400, 2400],
+  "display_seconds": [-120, 600],
+  "period_bands_s": [[5, 10], [10, 20], [20, 40], [40, 80]],
+  "response_prefilter_hz": [0.002, 0.004, 0.40, 0.49],
+  "spectral": {
+    "segment_seconds": 2048,
+    "overlap": 0.5,
+    "frequency_bounds": [0.006, 0.35],
+    "min_coherence": 0.5,
+    "regularization": 0.05,
+    "min_windows": 8,
+    "pressure_max_frequency": 0.35
+  }
+}

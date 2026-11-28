@@ -1,4 +1,9 @@
-prune src/pyfocal/.venv
-prune src/pyfocal/gui/pyfocal_runs
-global-exclude __pycache__
-global-exclude *.py[cod]
+# The checkout may contain local environments, run directories and scripts under src.
+global-exclude *
+include README.md pyproject.toml MANIFEST.in
+include src/pyfocal/*.py
+include src/pyfocal/gui/*.py
+include src/pyfocal/models/*.py
+include src/pyfocal/services/*.py
+include src/pyfocal/utils/*.py
+include src/pyfocal/data/velocity/crust1_cus_mean.nd

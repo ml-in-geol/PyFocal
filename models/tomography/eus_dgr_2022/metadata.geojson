@@ -1,0 +1,168 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "bbox": [
+        -104.5,
+        25.5,
+        -67.5,
+        49.5
+      ],
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              -104.5,
+              25.5
+            ],
+            [
+              -67.5,
+              25.5
+            ],
+            [
+              -67.5,
+              49.5
+            ],
+            [
+              -104.5,
+              49.5
+            ],
+            [
+              -104.5,
+              25.5
+            ]
+          ]
+        ]
+      },
+      "properties": {
+        "model": "EUS-DGR-2022",
+        "title": "3D shear-wave velocity model of the eastern United States",
+        "summary": "EUS-DGR-2022 (Chai, Ammon, Maceira, and Herrmann, 2022) is a shear velocity model that combines spatially interpolated/smoothed receiver functions, surface-wave dispersion and gravity observations through a 3D simultaneous inversion to image the subsurface S-wave velocity structure of the eastern U.S. region. DGR stands for dispersion, gravity and receiver functions.",
+        "reference": "Chai, Ammon, Maceira, and Herrman, 2022",
+        "reference_pid": "doi:10.1029/2021GC010233",
+        "repository_doi": "10.17611/dp/emc.2023.eusdgr2022.1",
+        "year": "2022",
+        "data_revision": "r0.0",
+        "version": "v0.0",
+        "model_type": "3D Tomography Earth Model",
+        "model_subtype": "Shear-wave velocity (km/s)",
+        "filename": "EUS-DGR-2022.r0.0-n4c.nc",
+        "size_mb": 0.54,
+        "format": "NETCDF4_CLASSIC",
+        "grid_ref": "latitude_longitude",
+        "projection_type": "geographic_wgs84",
+        "projection_notes": "Unprojected geographic coordinates, WGS 84 datum",
+        "grid_dim": "3D",
+        "geospatial_lat_min": 25.5,
+        "geospatial_lat_max": 49.5,
+        "geospatial_lat_resolution": 1.0,
+        "geospatial_lon_min": -104.5,
+        "geospatial_lon_max": -67.5,
+        "geospatial_lon_resolution": 1.0,
+        "geospatial_vertical_min": 1.0,
+        "geospatial_vertical_max": 2048.0,
+        "geospatial_vertical_units": "km",
+        "longitude_domain": "-180_to_180",
+        "coverage": "regional",
+        "variables": {
+          "vs": "Shear Velocity",
+          "vp": "P Velocity",
+          "rho": "Density"
+        },
+        "variable_stats": {
+          "vs": {
+            "long_name": "Shear Velocity",
+            "units": "km.s-1",
+            "dtype": "float32",
+            "dims": [
+              "depth",
+              "latitude",
+              "longitude"
+            ],
+            "shape": [
+              99,
+              25,
+              38
+            ],
+            "valid_range_attr": null,
+            "fill_value": "None",
+            "min": 0.0,
+            "max": 7.4164,
+            "nan_count": 0,
+            "nan_fraction": 0.0
+          },
+          "vp": {
+            "long_name": "P Velocity",
+            "units": "km.s-1",
+            "dtype": "float32",
+            "dims": [
+              "depth",
+              "latitude",
+              "longitude"
+            ],
+            "shape": [
+              99,
+              25,
+              38
+            ],
+            "valid_range_attr": null,
+            "fill_value": "None",
+            "min": 1.4988,
+            "max": 13.7314,
+            "nan_count": 0,
+            "nan_fraction": 0.0
+          },
+          "rho": {
+            "long_name": "Density",
+            "units": "kg.m-3",
+            "dtype": "float32",
+            "dims": [
+              "depth",
+              "latitude",
+              "longitude"
+            ],
+            "shape": [
+              99,
+              25,
+              38
+            ],
+            "valid_range_attr": null,
+            "fill_value": "None",
+            "min": 1000.2,
+            "max": 4312.5,
+            "nan_count": 0,
+            "nan_fraction": 0.0
+          }
+        },
+        "coord_stats": {
+          "lat": {
+            "name": "latitude",
+            "min": 25.5,
+            "max": 49.5,
+            "step": 1.0,
+            "units": "degrees_north",
+            "size": 25
+          },
+          "lon": {
+            "name": "longitude",
+            "min": -104.5,
+            "max": -67.5,
+            "step": 1.0,
+            "units": "degrees_east",
+            "size": 38
+          },
+          "vertical": {
+            "name": "depth",
+            "min": 1.0,
+            "max": 2048.0,
+            "step": 5.0,
+            "units": "km",
+            "size": 99
+          }
+        }
+      }
+    }
+  ]
+}

@@ -4,11 +4,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from pyfocal.paths import default_cache_root
 from pyfocal.services.path_models import (
     Crust1PathModelProvider,
     PathModelError,
     discover_crust1_directory,
 )
+from pyfocal.services.tomography_models import EusDgrPathModelProvider, discover_eus_dgr_model
 
 
 class ForwardModelError(RuntimeError):
@@ -131,13 +133,22 @@ class InstaseisForwardSolver:
         return_obspy_stream: bool = True,
         receiver_id: str | None = None,
     ):
-        return self.database.get_greens_function(
+        request = dict(
             epicentral_distance_in_degree=epicentral_distance_in_degree,
             source_depth_in_m=source_depth_in_m,
             origin_time=origin_time,
             kind=kind,
             return_obspy_stream=return_obspy_stream,
         )
+        try:
+            return self.database.get_greens_function(**request)
+        except ReferenceError as exc:
+            if str(exc) != "underlying object has vanished":
+                raise
+            # Numba can fail to serialize a weak dispatcher reference during
+            # first-call cache persistence. The compiled kernel is usable on
+            # retry; this read-only request is safe to repeat exactly once.
+            return self.database.get_greens_function(**request)
 
 
 @dataclass
@@ -692,21 +703,17 @@ def open_forward_solver(
         model_path = Path(model_text).expanduser()
         model_mode = str(options.get("pyfk_model_mode", "fixed")).strip().lower()
         path_model_provider = None
+        cache_setting = str(options.get("pyfk_path_cache_dir", "")).strip()
+        cache_path = Path(cache_setting).expanduser() if cache_setting else default_cache_root() / "path_models"
         if model_mode == "crust1_path_average":
             try:
                 crust1_directory = discover_crust1_directory(
                     str(options.get("crust1_data_path", "")).strip() or None
                 )
-                cache_text = str(
-                    options.get(
-                        "pyfk_path_cache_dir",
-                        Path.home() / ".cache" / "pyfocal" / "path_models",
-                    )
-                ).strip()
                 path_model_provider = Crust1PathModelProvider(
                     crust1_directory,
                     model_path,
-                    Path(cache_text).expanduser(),
+                    cache_path,
                     sample_step_km=_float_option(
                         options, "pyfk_path_sample_step_km", 50.0
                     ),
@@ -716,10 +723,21 @@ def open_forward_solver(
                 )
             except PathModelError as exc:
                 raise ForwardModelError(str(exc)) from exc
+        elif model_mode == "eus_dgr_2022_path_average":
+            try:
+                path_model_provider = EusDgrPathModelProvider(
+                    discover_eus_dgr_model(str(options.get("eus_dgr_data_path", "")).strip() or None),
+                    model_path,
+                    cache_path,
+                    sample_step_km=_float_option(options, "pyfk_path_sample_step_km", 50.0),
+                    mantle_splice_depth_km=_float_option(options, "pyfk_path_mantle_splice_depth_km", 60.0),
+                )
+            except PathModelError as exc:
+                raise ForwardModelError(str(exc)) from exc
         elif model_mode != "fixed":
             raise ForwardModelError(
                 f"Unknown PyFK model mode '{model_mode}'. Choose fixed or "
-                "crust1_path_average."
+                "crust1_path_average or eus_dgr_2022_path_average."
             )
         return PyFKForwardSolver(
             model_path,

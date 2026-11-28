@@ -8,10 +8,8 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from obspy import read
-
+from pyfocal.gui.defaults import discover_gui_path_defaults
 from pyfocal.models import DownloadRequest, InversionRequest, SeismicEvent
-from pyfocal.paths import default_runs_root
 from pyfocal.services import InversionEngine, WaveformDownloader
 from pyfocal.services.project import save_project_for_inversion
 from pyfocal.utils import AppLogger
@@ -46,27 +44,26 @@ DEFAULT_OUTPUT_NAME = (
 
 
 def parse_args() -> argparse.Namespace:
-    root = Path(__file__).resolve().parents[1]
+    defaults = discover_gui_path_defaults()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--output-root",
         type=Path,
-        default=default_runs_root(root),
+        default=defaults.runs_root,
     )
     parser.add_argument(
         "--pyfk-model",
         type=Path,
-        default=root / "models" / "velocity" / "crust1_cus_mean.nd",
+        default=defaults.pyfk_model,
+        required=defaults.pyfk_model is None,
+        help="PyFK continuation model (default: PYFOCAL_PYFK_MODEL or the bundled CUS profile).",
     )
     parser.add_argument(
         "--crust1-data",
         type=Path,
-        default=Path.home()
-        / "Tools"
-        / "AxiSEM3D"
-        / "examples"
-        / "02_3d_crust_S362ANI_regional"
-        / "crust1.0_raw_data",
+        default=defaults.crust1_directory,
+        required=defaults.crust1_directory is None,
+        help="Directory containing the four CRUST1.0 grids (default: PYFOCAL_CRUST1_DATA or a discovered grid).",
     )
     parser.add_argument(
         "--output-name",
@@ -160,6 +157,8 @@ def complete_broadband_rtz_stations(
     maximum_distance_deg: float,
     channel_family: str,
 ) -> list[str]:
+    from obspy import read
+
     families = (
         ("BH", "HH")
         if channel_family == "broadband"
