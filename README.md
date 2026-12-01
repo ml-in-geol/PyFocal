@@ -15,29 +15,31 @@ confirms that directory, while **Browse Existing Event** opens a previous run.
 
 ## Install and run
 
-From a clone of this repository, use Python 3.10 or newer with Tk support.
-Create an environment, install the waveform and mapping dependencies, and
-launch the GUI from that environment.
+Use a Python installation with pip and Tk support. Python 3.12 is a tested
+choice for class. Run these commands in a terminal.
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-# Ubuntu with Python 3.10 only (requires gfortran): bash scripts/install_instaseis_py310_linux.sh
-python -m pip install ".[seismic,maps]"
+git clone https://github.com/ml-in-geol/PyFocal.git
+cd PyFocal
+pip install -e .
 pyfocal
 ```
 
-On Ubuntu with Python 3.10, install GNU Fortran (`sudo apt install gfortran`)
-and run `bash scripts/install_instaseis_py310_linux.sh` in the activated
-environment before installing the seismic extra. The last Instaseis release
-for Python 3.10 needs a Fortran module built before pip can compile it.
-Python 3.11 and newer can install Instaseis from a wheel.
+After the first install, type `pyfocal` from any directory to open the GUI.
+Keep the cloned folder in place because the editable install runs its code.
+If the terminal cannot find the launch command, use `python -m pyfocal.app`
+with the Python you used for the install. Running `python -m tkinter` with
+that interpreter should open a small window. If pip reports an
+`externally-managed-environment`, you can install from the clone with
+`pipx install --editable .` and launch with `pyfocal`. [Installing pipx](https://pipx.pypa.io/stable/how-to/install-pipx.html)
 
-On Windows PowerShell, activate with `.\.venv\Scripts\Activate.ps1`.
-To check Tk, run `python -m tkinter` on a machine with a graphical display.
-For development, add `-e` to the project install command. The basic package
-installs with `python -m pip install .`. The `tomography` extra adds support
-for the optional EUS-DGR model. PyFK installation is described under Forward Solvers.
+The default install includes waveform processing, plotting, maps, and (on
+Python 3.11 and newer) the Instaseis solver. On Python 3.10, the GUI and
+waveform tools install with the same command. To add Instaseis on Ubuntu
+with Python 3.10, install GNU Fortran (`sudo apt install gfortran`) and run
+`bash scripts/install_instaseis_py310_linux.sh` from the clone with the same
+Python. Use `pip install -e ".[tomography]"` for the EUS-DGR model.
+The [Forward Solvers](#forward-solvers) section covers the optional PyFK solver.
 
 ## Current status
 
@@ -73,7 +75,7 @@ files must be regenerated to recover frequencies lost under an older prefilter.
 
 Select `grid_search` in **4) Inversion**, then choose either `instaseis` or `pyfk` under **Forward Solver**. The default coarse grid uses 30 degree strike/rake steps and a 15 degree dip step. Both backends form the same RTP moment-tensor basis, filter synthetic copies with the selected phase band before extracting the observation window, and search double-couple mechanisms using common displacement, velocity, or acceleration units.
 
-GUI paths are populated opportunistically and are not startup requirements:
+The GUI discovers local paths automatically. The following overrides are optional.
 
 - `PYFOCAL_CACHE_DIR` sets the cache root for maps, model discovery, and path models.
 - `PYFOCAL_RUNS_DIR` overrides the project run directory.

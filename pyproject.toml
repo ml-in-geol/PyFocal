@@ -12,22 +12,18 @@ authors = [{ name = "PyFocal Contributors" }]
 dependencies = [
   "numpy>=1.24",
   "requests>=2.31",
+  "obspy>=1.4",
+  "scipy>=1.10",
+  "matplotlib>=3.8",
+  "cartopy>=0.23",
+  "instaseis>=1.4; python_version >= '3.11'",
 ]
 
 [project.optional-dependencies]
-seismic = [
-  "obspy>=1.4",
-  "instaseis>=1.4",
-  "scipy>=1.10",
-]
-maps = [
-  "matplotlib>=3.8",
-  "cartopy>=0.23",
-]
-test = [
-  "pytest>=8",
-  "obspy>=1.4",
-]
+# Keep existing install commands valid, including the source-only Python 3.10 solver.
+seismic = ["instaseis>=1.4; python_version < '3.11'"]
+maps = []
+test = ["pytest>=8"]
 tomography = [
   "h5py>=3.8",
 ]

@@ -57,7 +57,7 @@ class GeoMapPanel(ttk.Frame):
             ttk.Label(
                 self,
                 text=(
-                    "Cartopy map backend unavailable. Install PyFocal with the maps extra.\n"
+                    "Could not load the Cartopy map. Check the Python installation used to run PyFocal.\n"
                     f"Reason: {exc}"
                 ),
                 justify=tk.LEFT,
