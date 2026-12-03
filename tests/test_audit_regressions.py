@@ -263,12 +263,14 @@ def test_results_drop_previous_station_cards(tmp_path: Path, project_state: str)
         (directory / "windows").mkdir(parents=True)
     stale_card = Mock()
     results = SimpleNamespace(
-        app_state=SimpleNamespace(event_root=event, inversion_dir=directory), fit_event_root=None,
+        app_state=SimpleNamespace(event_root=event, inversion_dir=directory),
         station_windows={"OLD": {"Pz": tmp_path / "old.sac"}}, status_var=Mock(),
-        station_container=Mock(), _load_result_summary=Mock(),
+        station_container=Mock(),
     )
+    results._current_fit_source = lambda: InversionResultsSubtab._current_fit_source(results)
+    results._clear_windowed_data = lambda: InversionResultsSubtab._clear_windowed_data(results)
     results.station_container.winfo_children.return_value = [stale_card]
-    InversionResultsSubtab.load_saved_results(results)
+    InversionResultsSubtab._load_windowed_data(results)
     stale_card.destroy.assert_called_once()
     assert results.station_windows == {}
 

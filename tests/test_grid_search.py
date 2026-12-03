@@ -324,6 +324,46 @@ class GridSearchTests(unittest.TestCase):
         np.testing.assert_allclose(shifted[:3], 0.0)
         np.testing.assert_allclose(shifted[5:], 0.0)
 
+    def test_phase_rayleigh_reference_velocity_defaults_to_4p5_and_accepts_override(self) -> None:
+        engine = InversionEngine()
+        origin_dt = datetime(2024, 1, 1, tzinfo=timezone.utc)
+        origin = UTCDateTime(origin_dt)
+        event = SeismicEvent("phase-window", origin_dt, 0.0, 0.0, 8.0, 4.0, "test")
+        with tempfile.TemporaryDirectory() as tempdir:
+            event_root = Path(tempdir)
+            processed = event_root / "waveforms" / "processed"
+            processed.mkdir(parents=True)
+            for channel in ("BHZ", "BHT"):
+                trace = Trace(data=np.sin(np.arange(701) * 2 * np.pi / 30))
+                trace.stats.network, trace.stats.station = "XX", "TEST"
+                trace.stats.location, trace.stats.channel = "00", channel
+                trace.stats.starttime = origin - 120
+                trace.stats.sac = {
+                    "gcarc": 450.0 / 111.19, "dist": 450.0, "az": 35.0,
+                    "evdp": 8.0, "evla": 0.0, "evlo": 0.0, "stla": 2.0, "stlo": 2.0,
+                }
+                trace.write(str(processed / f"{channel}.sac"), format="SAC")
+
+            for name, velocity, options in (
+                ("default", 4.5, {}),
+                ("override", 4.0, {"phase_rayleigh_reference_velocity_km_s": "4.0"}),
+            ):
+                with self.subTest(name=name):
+                    request = InversionRequest(
+                        event, event_root, "grid_search",
+                        extra_options={"use_p": "false", "use_s": "false", **options},
+                    )
+                    run = event_root / name
+                    run.mkdir()
+                    summary = engine._window_waveforms(request, run)
+                    self.assertTrue(summary.startswith("Windowing complete"), summary)
+                    index = json.loads((run / "window_index.json").read_text())
+                    meta = index["XX.TEST.00"]["meta"]
+                    distance_km = meta["distance_km"]
+                    self.assertAlmostEqual(meta["Rayleigh_z"]["window_start_rel_s"], distance_km / velocity)
+                    self.assertEqual(meta["Rayleigh_z"]["reference_velocity_km_s"], velocity)
+                    self.assertAlmostEqual(meta["Love_t"]["window_start_rel_s"], distance_km / 5.0)
+
     def test_regional_full_waveform_windows_all_three_components_without_taup(self) -> None:
         engine = InversionEngine()
         origin_dt = datetime(2024, 1, 1, tzinfo=timezone.utc)
@@ -845,13 +885,15 @@ class GridSearchTests(unittest.TestCase):
             paths: dict[str, str] = {}
             for phase, channel in (("Rayleigh_z", "BHZ"), ("Love_t", "BHT")):
                 trace = _window_trace(origin, channel)
+                shifted_grid = trace.copy()
+                shift = delayed_by_samples if phase == "Rayleigh_z" else -delayed_by_samples
+                shifted_grid.stats.starttime -= shift * float(trace.stats.delta)
                 design = engine._minson_design_matrix(
-                    fake_db.get_greens_function(), phase, trace, origin, 35.0, (1.0 / 60.0, 1.0 / 20.0)
+                    fake_db.get_greens_function(), phase, shifted_grid, origin, 35.0, (1.0 / 60.0, 1.0 / 20.0)
                 )
                 self.assertIsNotNone(design)
-                synthetic = design @ true_coefficients * scalar_moment
-                trace.data = np.zeros_like(synthetic)
-                trace.data[delayed_by_samples:] = synthetic[:-delayed_by_samples]
+                trace.data = design @ true_coefficients * scalar_moment
+                self.assertTrue(np.all(trace.data[[0, -1]] != 0.0))
                 path = windows_dir / f"{phase}.sac"
                 trace.write(str(path), format="SAC")
                 paths[phase] = str(path)
@@ -872,7 +914,8 @@ class GridSearchTests(unittest.TestCase):
         self.assertEqual(alignment["mode"], "waveform_xcorr")
         self.assertEqual(len(alignment["best_solution_shifts"]), 2)
         for item in alignment["best_solution_shifts"]:
-            self.assertAlmostEqual(item["shift_s"], delayed_by_samples, places=6)
+            expected = delayed_by_samples if item["window"] == "Rayleigh_z" else -delayed_by_samples
+            self.assertAlmostEqual(item["shift_s"], expected, places=6)
             self.assertGreater(item["correlation"], 0.999)
         self.assertGreater(result["best_solution"]["variance_reduction"], 0.999999)
 
@@ -924,18 +967,19 @@ class GridSearchTests(unittest.TestCase):
             paths: dict[str, str] = {}
             for phase, channel in (("Pz", "BHZ"), ("Pr", "BHR")):
                 trace = _window_trace(origin, channel)
+                shifted_grid = trace.copy()
+                shifted_grid.stats.starttime -= delayed_by_samples * float(trace.stats.delta)
                 design = engine._minson_design_matrix(
                     fake_db.get_greens_function(),
                     phase,
-                    trace,
+                    shifted_grid,
                     origin,
                     35.0,
                     (1.0 / 30.0, 1.0 / 10.0),
                 )
                 self.assertIsNotNone(design)
-                synthetic = design @ true_coefficients * scalar_moment
-                trace.data = np.zeros_like(synthetic)
-                trace.data[delayed_by_samples:] = synthetic[:-delayed_by_samples]
+                trace.data = design @ true_coefficients * scalar_moment
+                self.assertTrue(np.all(trace.data[[0, -1]] != 0.0))
                 path = windows_dir / f"{phase}.sac"
                 trace.write(str(path), format="SAC")
                 paths[phase] = str(path)
@@ -1020,18 +1064,19 @@ class GridSearchTests(unittest.TestCase):
             phase_meta: dict[str, dict[str, object]] = {}
             for phase, channel in (("Pz", "BHZ"), ("Pr", "BHR")):
                 trace = _window_trace(origin, channel)
+                shifted_grid = trace.copy()
+                shifted_grid.stats.starttime -= delayed_by_samples * float(trace.stats.delta)
                 design = engine._minson_design_matrix(
                     fake_db.get_greens_function(),
                     phase,
-                    trace,
+                    shifted_grid,
                     origin,
                     35.0,
                     (1.0 / 30.0, 1.0 / 10.0),
                 )
                 self.assertIsNotNone(design)
-                synthetic = design @ true_coefficients * scalar_moment
-                trace.data = np.zeros_like(synthetic)
-                trace.data[delayed_by_samples:] = synthetic[:-delayed_by_samples]
+                trace.data = design @ true_coefficients * scalar_moment
+                self.assertTrue(np.all(trace.data[[0, -1]] != 0.0))
                 path = windows_dir / f"{phase}.sac"
                 trace.write(str(path), format="SAC")
                 paths[phase] = str(path)

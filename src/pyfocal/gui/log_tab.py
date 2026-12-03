@@ -19,18 +19,24 @@ class LogTab(ttk.Frame):
         self.text.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
         self.text.configure(state=tk.DISABLED)
 
-        self.logger.subscribe(self._append)
-        for line in self.logger.messages:
-            self._append(line)
+        self._displayed = 0
+        self._refresh()
 
-    def _append(self, line: str) -> None:
-        self.text.configure(state=tk.NORMAL)
-        self.text.insert(tk.END, line + "\n")
-        self.text.see(tk.END)
-        self.text.configure(state=tk.DISABLED)
+    def _refresh(self) -> None:
+        # Downloads also write to the log from a worker. Only Tk's event
+        # loop may update the text widget.
+        lines = self.logger.messages[self._displayed:]
+        if lines:
+            self.text.configure(state=tk.NORMAL)
+            self.text.insert(tk.END, "\n".join(lines) + "\n")
+            self.text.see(tk.END)
+            self.text.configure(state=tk.DISABLED)
+            self._displayed += len(lines)
+        self.after(150, self._refresh)
 
     def _clear(self) -> None:
         self.logger.messages.clear()
+        self._displayed = 0
         self.text.configure(state=tk.NORMAL)
         self.text.delete("1.0", tk.END)
         self.text.configure(state=tk.DISABLED)

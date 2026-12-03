@@ -1,0 +1,24 @@
+# Full PyFocal setup for macOS and Linux. PyFK builds with a system C compiler.
+name: pyfocal
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.12
+  - pip
+  - tk
+  - numpy>=2,<3
+  - scipy>=1.10
+  - requests>=2.31
+  - obspy>=1.4
+  - matplotlib-base>=3.8
+  - cartopy>=0.23
+  - reportlab>=4
+  - pypdf>=5
+  - instaseis>=1.5
+  - h5py>=3.8
+  - cysignals>=1.11
+  - pytest>=8
+  - pip:
+      - "-e ."
+      - ./vendor/pyfk

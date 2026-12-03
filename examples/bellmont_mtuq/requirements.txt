@@ -1,0 +1,8 @@
+# Tested with Python 3.12. Install your MTUQ clone separately and editable.
+# Direct scientific/runtime dependencies, not a full cross-platform lock.
+numpy==1.26.4
+scipy==1.17.1
+obspy==1.5.1
+instaseis==1.5.0
+matplotlib==3.11.2
+numba==0.68.0

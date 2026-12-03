@@ -70,3 +70,33 @@ the shortest dispersion constraint. The 1-degree grid and the first depth at
 1 km do not resolve detailed local sediments or near-station structure. Love
 dispersion was not directly inverted. Path-averaged synthetics cannot reproduce
 full 3D scattering, focusing, or laterally varying ray paths.
+
+## Illinois Rerun Protocol
+
+`scripts/run_illinois_eus_dgr.py` reruns all nine Illinois events at 2-30 km in
+2-km steps, with 5-degree SDR grids, 2-10 s velocity waveforms, 35-s regional
+windows, station-balanced weights, and candidate/channel-specific synthetic-only
+shifts limited to +/-10 s. It reuses the original response-corrected observations
+and the audited PhaseNet+ polarity signs/confidences; it does not repick signs.
+
+Matched results freeze the previous CRUST1 joint-selected waveform masks. Main
+joint runs use EUS path-specific P takeoff geometry; `joint_fixed_rays` keeps the
+old CRUST1 rays to isolate waveform-model effects. A separate, monotonically
+CC-pruned sensitivity retains only channels with CC >=0.5 at its own best fit.
+It can remove channels from the matched mask, but is **not** a fresh search of
+every originally downloaded station. Compare different models using matched
+masks, not VR values from differently screened data.
+
+`scripts/run_standard_eus_validation.py` repeats Standard's fixed 15-window
+union and five-window sensitivity, six polarity weights, 19 physical-site,
+15 spatial-cluster, and four azimuth-sector holdouts. It keeps the exact same
+fixed-CUS takeoff geometry as the earlier controlled tests. All data at a held
+site/block are removed before selecting mechanism, moment, and depth. Weight
+sweeps are sensitivity tests, not a way to select an optimal weight from these
+same holdouts. The waveform mask was selected before validation, not nested.
+
+Runtime outputs and GUI projects are separate from previous experiments under
+`pyfocal_runs/validation/illinois_eus_dgr_20261020_v2/` and remain excluded from Git.
+The unsuffixed directory contains the interrupted diagnostic run that exposed
+critical-slowness roundoff in the bundled PyFK ray routine. It is not a completed
+scientific result. The v2 run uses the rebuilt fix and a fresh numerical GF cache.

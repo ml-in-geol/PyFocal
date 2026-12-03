@@ -11,8 +11,10 @@ from tkinter import filedialog, messagebox, ttk
 
 import numpy as np
 
+from pyfocal.gui.results_report import RecordSectionFigure, draw_focal_mechanism
 from pyfocal.gui.state import AppState
 from pyfocal.models import InversionRequest, SeismicEvent
+from pyfocal.services.inversion import DEFAULT_PHASE_RAYLEIGH_REFERENCE_VELOCITY
 from pyfocal.services.path_models import PathModelError
 from pyfocal.services.tomography_models import discover_eus_dgr_model
 from pyfocal.services import (
@@ -23,6 +25,7 @@ from pyfocal.services import (
     WaveformFitRecord,
     load_appraisal_shifts,
     save_appraisal_shifts,
+    shift_synthetic_fixed_support,
     suggest_p_pick_sta_lta,
     waveform_correlation,
     waveform_variance_reduction,
@@ -203,6 +206,7 @@ class InversionSetupSubtab(ttk.Frame):
         self.p_window_var = tk.StringVar(value="30")
         self.s_window_var = tk.StringVar(value="30")
         self.rayleigh_window_var = tk.StringVar(value="120")
+        self.phase_rayleigh_velocity_var = tk.StringVar(value=f"{DEFAULT_PHASE_RAYLEIGH_REFERENCE_VELOCITY:g}")
         self.love_window_var = tk.StringVar(value="120")
         self.p_period_var = tk.StringVar(value="10-30")
         self.s_period_var = tk.StringVar(value="10-30")
@@ -449,6 +453,10 @@ class InversionSetupSubtab(ttk.Frame):
 
         ttk.Label(frm, text="Rayleigh period range (s)").grid(row=12, column=0, sticky=tk.W, padx=6, pady=4)
         ttk.Entry(frm, textvariable=self.rayleigh_period_var, width=20).grid(row=12, column=1, sticky=tk.W, padx=6, pady=4)
+        rayleigh_timing = ttk.Frame(frm)
+        rayleigh_timing.grid(row=12, column=2, sticky=tk.W, padx=6, pady=4)
+        ttk.Label(rayleigh_timing, text="Rayleigh window reference (km/s)").pack(side=tk.LEFT)
+        ttk.Entry(rayleigh_timing, textvariable=self.phase_rayleigh_velocity_var, width=7).pack(side=tk.LEFT, padx=6)
 
         ttk.Label(frm, text="Love period range (s)").grid(row=13, column=0, sticky=tk.W, padx=6, pady=4)
         ttk.Entry(frm, textvariable=self.love_period_var, width=20).grid(row=13, column=1, sticky=tk.W, padx=6, pady=4)
@@ -823,6 +831,7 @@ class InversionSetupSubtab(ttk.Frame):
             "p_window_s": self.p_window_var,
             "s_window_s": self.s_window_var,
             "rayleigh_window_s": self.rayleigh_window_var,
+            "phase_rayleigh_reference_velocity_km_s": self.phase_rayleigh_velocity_var,
             "love_window_s": self.love_window_var,
             "p_period_range_s": self.p_period_var,
             "s_period_range_s": self.s_period_var,
@@ -967,6 +976,7 @@ class InversionSetupSubtab(ttk.Frame):
                 "p_window_s": self.p_window_var.get().strip(),
                 "s_window_s": self.s_window_var.get().strip(),
                 "rayleigh_window_s": self.rayleigh_window_var.get().strip(),
+                "phase_rayleigh_reference_velocity_km_s": self.phase_rayleigh_velocity_var.get().strip(),
                 "love_window_s": self.love_window_var.get().strip(),
                 "p_period_range_s": self.p_period_var.get().strip(),
                 "s_period_range_s": self.s_period_var.get().strip(),
@@ -2101,7 +2111,17 @@ class RecordSectionSubtab(ttk.Frame):
         self.status_var.set(f"Plotted {len(order)} selected stations in record section mode='{mode}'.")
 
 
+_FitSource = tuple[Path, Path, tuple[tuple[int, int] | None, ...]]
+
+
 class InversionResultsSubtab(ttk.Frame):
+    _STATION_FIT_GROUPS = {
+        "Regional": (("Z", "Regional_z"), ("R", "Regional_r"), ("T", "Regional_t")),
+        "Surface waves": (("Rayleigh Z", "Rayleigh_z"), ("Love T", "Love_t")),
+        "P waves": (("Z", "Pz"), ("R", "Pr")),
+        "S waves": (("Z", "Sz"), ("R", "Sr"), ("T", "St")),
+    }
+
     def __init__(self, master: tk.Misc, app_state: AppState, setup_tab: InversionSetupSubtab, inverter: InversionEngine) -> None:
         super().__init__(master)
         self.app_state = app_state
@@ -2123,10 +2143,13 @@ class InversionResultsSubtab(ttk.Frame):
         self.fit_station_page = 0
         self.fit_selected_key: tuple[str, str] | None = None
         self.fit_drag_state: dict[str, object] | None = None
-        self.fit_event_root: Path | None = None
-        self.fit_inversion_dir: Path | None = None
+        self._fit_source: _FitSource | None = None
+        self._last_fit_attempt: _FitSource | None = None
+        self._loaded_window_source: _FitSource | None = None
+        self._record_section_figure: RecordSectionFigure | None = None
         self._appraisal_queue: Queue | None = None
         self._full_mt_queue: Queue | None = None
+        self._pdf_report_queue: Queue | None = None
         self._build_layout()
 
     def _build_layout(self) -> None:
@@ -2144,21 +2167,22 @@ class InversionResultsSubtab(ttk.Frame):
         results_header.columnconfigure(0, weight=1)
         self.solution_var = tk.StringVar(
             value=(
-                "Run a grid search to see the preferred mechanism and "
-                "ranked solutions here."
+                "Run an inversion or open a saved project to inspect its waveform fits."
             )
         )
+        summary = ttk.Frame(results_header)
+        summary.grid(row=0, column=0, sticky="ew", padx=(0, 8))
         ttk.Label(
-            results_header,
+            summary,
             textvariable=self.solution_var,
             justify=tk.LEFT,
             wraplength=940,
-        ).grid(
-            row=0,
-            column=0,
-            sticky="ew",
-            padx=(0, 8),
+        ).pack(fill=tk.X)
+        self.pdf_report_button = ttk.Button(
+            summary, text="Make Pretty PDF Report",
+            command=self._start_pdf_report, state="disabled",
         )
+        self.pdf_report_button.pack(anchor=tk.W, pady=(8, 0))
         self._build_result_beachball(results_header)
 
         self.results_notebook = ttk.Notebook(self)
@@ -2169,20 +2193,19 @@ class InversionResultsSubtab(ttk.Frame):
             padx=8,
             pady=(0, 8),
         )
-        windowed_tab = ttk.Frame(self.results_notebook)
         self.appraisal_tab = ttk.Frame(self.results_notebook)
-        self.results_notebook.add(windowed_tab, text="Windowed Data")
-        self.results_notebook.add(
-            self.appraisal_tab,
-            text="Interactive Waveform Fit",
-        )
+        self.metrics_tab = ttk.Frame(self.results_notebook)
+        self.windowed_tab = ttk.Frame(self.results_notebook)
+        self.results_notebook.add(self.appraisal_tab, text="Waveform Fits")
+        self.results_notebook.add(self.metrics_tab, text="Fit Metrics")
+        self.results_notebook.add(self.windowed_tab, text="Windowed Data")
 
-        window_controls = ttk.Frame(windowed_tab, padding=(6, 6))
+        window_controls = ttk.Frame(self.windowed_tab, padding=(6, 6))
         window_controls.pack(fill=tk.X)
         ttk.Button(
             window_controls,
             text="Reload Windowed Data",
-            command=self.load_saved_results,
+            command=self._load_windowed_data,
         ).pack(side=tk.LEFT)
         self.status_var = tk.StringVar(value="No windowed data loaded.")
         ttk.Label(
@@ -2190,7 +2213,7 @@ class InversionResultsSubtab(ttk.Frame):
             textvariable=self.status_var,
         ).pack(side=tk.LEFT, padx=10)
 
-        body = ttk.LabelFrame(windowed_tab, text="Windowed Data By Station")
+        body = ttk.LabelFrame(self.windowed_tab, text="Windowed Data By Station")
         body.pack(fill=tk.BOTH, expand=True)
         body.rowconfigure(0, weight=1)
         body.columnconfigure(0, weight=1)
@@ -2206,6 +2229,8 @@ class InversionResultsSubtab(ttk.Frame):
         self.station_container.bind("<Configure>", self._on_station_container_configure)
         self.scroll_canvas.bind("<Configure>", self._on_canvas_configure)
         self._build_appraisal_layout()
+        self._build_fit_metrics_layout()
+        self.results_notebook.bind("<<NotebookTabChanged>>", self._on_results_view_changed)
 
     def _build_result_beachball(self, master: tk.Misc) -> None:
         host = ttk.Frame(master, width=350, height=145)
@@ -2334,29 +2359,18 @@ class InversionResultsSubtab(ttk.Frame):
             default_title = "Best DC"
         axis.clear()
         try:
-            from obspy.imaging.beachball import beach
-
-            mechanism, caption = self._result_focal_mechanism(solution)
-            collection = beach(
-                mechanism,
-                xy=(0.0, 0.0),
-                width=170.0,
-                facecolor="#3b78a0",
-                edgecolor="#151515",
-                linewidth=0.8,
-            )
-            axis.add_collection(collection)
+            _, caption = self._result_focal_mechanism(solution)
+            draw_focal_mechanism(axis, solution)
         except Exception as exc:
             self._clear_result_mechanism_axis(
                 axis,
-                f"Plot failed:\n{exc}",
+                f"Plot failed.\n{exc}",
                 title or default_title,
             )
             self.result_beachball_canvas.draw_idle()
             return
 
-        axis.set_xlim(-100.0, 100.0)
-        axis.set_ylim(-125.0, 108.0)
+        axis.set_ylim(-1.42, 1.05)
         axis.set_aspect("equal")
         axis.set_title(
             title or default_title,
@@ -2366,7 +2380,7 @@ class InversionResultsSubtab(ttk.Frame):
         )
         axis.text(
             0.0,
-            -103.0,
+            -1.12,
             caption,
             ha="center",
             va="top",
@@ -2384,10 +2398,13 @@ class InversionResultsSubtab(ttk.Frame):
         controls.grid(row=0, column=0, sticky="ew")
         self.build_fit_button = ttk.Button(
             controls,
-            text="Build / Reload Fits",
-            command=self._start_build_waveform_fits,
+            text="Reload Fits",
+            command=lambda: self.load_saved_results(reload_fits=True),
         )
         self.build_fit_button.grid(row=0, column=0, padx=(0, 8), pady=2)
+        ttk.Button(
+            controls, text="Open Record Sections", command=self._open_record_sections,
+        ).grid(row=1, column=0, padx=(0, 8), pady=2)
 
         self.fit_view_var = tk.StringVar(value="station by station")
         ttk.Label(controls, text="View").grid(
@@ -2414,24 +2431,20 @@ class InversionResultsSubtab(ttk.Frame):
         )
 
         self.fit_phase_var = tk.StringVar(value="")
-        ttk.Label(controls, text="Phase").grid(
-            row=0,
-            column=3,
-            padx=(4, 3),
-            pady=2,
+        ttk.Label(controls, text="Windows").grid(
+            row=0, column=3, padx=(4, 3), pady=2,
         )
         self.fit_phase_box = ttk.Combobox(
-            controls,
-            textvariable=self.fit_phase_var,
-            values=[],
-            width=14,
-            state="disabled",
+            controls, textvariable=self.fit_phase_var, width=14, state="disabled",
         )
-        self.fit_phase_box.grid(row=0, column=4, padx=(0, 8), pady=2)
-        self.fit_phase_box.bind(
-            "<<ComboboxSelected>>",
-            lambda _: self._draw_waveform_fits(),
+        self.fit_group_var = tk.StringVar(value="")
+        self.fit_group_box = ttk.Combobox(
+            controls, textvariable=self.fit_group_var, width=14, state="disabled",
         )
+        for box in (self.fit_phase_box, self.fit_group_box):
+            box.grid(row=0, column=4, padx=(0, 8), pady=2)
+            box.bind("<<ComboboxSelected>>", lambda _: self._reset_fit_station_page())
+        self.fit_phase_box.grid_remove()
 
         self.fit_y_mode_var = tk.StringVar(value="distance_deg")
         ttk.Label(controls, text="Y order").grid(
@@ -2440,13 +2453,15 @@ class InversionResultsSubtab(ttk.Frame):
             padx=(4, 3),
             pady=2,
         )
-        ttk.Combobox(
+        order_box = ttk.Combobox(
             controls,
             textvariable=self.fit_y_mode_var,
             values=["distance_deg", "index"],
             width=12,
             state="readonly",
-        ).grid(row=0, column=6, padx=(0, 8), pady=2)
+        )
+        order_box.grid(row=0, column=6, padx=(0, 8), pady=2)
+        order_box.bind("<<ComboboxSelected>>", lambda _: self._draw_waveform_fits())
 
         self.fit_scale_var = tk.StringVar(value="1.0")
         ttk.Label(controls, text="Scale").grid(
@@ -2598,6 +2613,7 @@ class InversionResultsSubtab(ttk.Frame):
         self.full_mt_button = ttk.Button(
             controls,
             text="Perform Full Moment Tensor Inversion",
+            state="disabled",
             command=self._start_full_mt_inversion,
         )
         self.full_mt_button.grid(
@@ -2610,15 +2626,17 @@ class InversionResultsSubtab(ttk.Frame):
 
         self.fit_status_var = tk.StringVar(
             value=(
-                "Build fits from the saved inversion. Use the toolbar to zoom; "
-                "drag a red synthetic left/right when pan/zoom is inactive."
+                "Open a saved inversion to see observed and synthetic waveforms."
             )
         )
-        ttk.Label(
-            self.appraisal_tab,
-            textvariable=self.fit_status_var,
-            justify=tk.LEFT,
-        ).grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 5))
+        fit_status = ttk.Label(
+            self.appraisal_tab, textvariable=self.fit_status_var, justify=tk.LEFT,
+        )
+        fit_status.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 5))
+        self.appraisal_tab.bind(
+            "<Configure>",
+            lambda event: fit_status.configure(wraplength=max(100, event.width - 20)),
+        )
 
         plot_frame = ttk.Frame(self.appraisal_tab)
         plot_frame.grid(row=2, column=0, sticky="nsew")
@@ -2664,62 +2682,182 @@ class InversionResultsSubtab(ttk.Frame):
         )
         self.fit_canvas.draw()
 
+    def _build_fit_metrics_layout(self) -> None:
+        self.metrics_tab.columnconfigure(0, weight=1)
+        self.metrics_tab.rowconfigure(1, weight=1)
+        self.fit_metrics_summary_var = tk.StringVar(value="No waveform fits loaded.")
+        ttk.Label(self.metrics_tab, textvariable=self.fit_metrics_summary_var).grid(
+            row=0, column=0, sticky="ew", padx=10, pady=8,
+        )
+        self.fit_metrics = ttk.Treeview(
+            self.metrics_tab, show="headings", selectmode="browse",
+            columns=("station", "window", "distance", "azimuth", "shift", "cc", "vr", "selection"),
+        )
+        headings = ("Station", "Window", "Distance (°)", "Azimuth (°)", "Shift (s)", "CC", "VR (%)", "Selection")
+        widths = (150, 125, 95, 95, 85, 75, 85, 110)
+        for column, label, width in zip(self.fit_metrics["columns"], headings, widths):
+            self.fit_metrics.heading(
+                column, text=label, command=lambda name=column: self._sort_fit_metrics(name),
+            )
+            self.fit_metrics.column(column, width=width, anchor=tk.CENTER, stretch=True)
+        self.fit_metrics.grid(row=1, column=0, sticky="nsew", padx=(8, 0))
+        scrollbar = ttk.Scrollbar(self.metrics_tab, orient=tk.VERTICAL, command=self.fit_metrics.yview)
+        scrollbar.grid(row=1, column=1, sticky="ns", padx=(0, 8))
+        self.fit_metrics.configure(yscrollcommand=scrollbar.set)
+        self.fit_metrics.bind("<Double-1>", self._inspect_fit_metric)
+        self.fit_metrics.bind("<Return>", self._inspect_fit_metric)
+        ttk.Button(self.metrics_tab, text="Show Selected Fit", command=self._inspect_fit_metric).grid(
+            row=2, column=0, sticky="w", padx=8, pady=8,
+        )
+        self._fit_metrics_order = ("distance", False)
+        self._fit_metrics_records: dict[str, WaveformFitRecord] = {}
+        self._fit_metrics_values: dict[str, dict[str, str | float]] = {}
+
+    def _on_results_view_changed(self, _: object) -> None:
+        selected = self.results_notebook.select()
+        if selected == str(self.windowed_tab):
+            if self._loaded_window_source != self._fit_source or self._fit_source is None:
+                self._load_windowed_data()
+        elif selected == str(self.metrics_tab):
+            self._refresh_fit_metrics()
+
+    def _refresh_fit_metrics(self) -> None:
+        dataset = self.fit_dataset
+        children = self.fit_metrics.get_children()
+        if children:
+            self.fit_metrics.delete(*children)
+        self._fit_metrics_records.clear()
+        self._fit_metrics_values.clear()
+        if dataset is None:
+            self.fit_metrics_summary_var.set(self.fit_status_var.get())
+            return
+
+        selected = self._selected_fit_keys()
+        for record in dataset.records:
+            key = (record.station, record.phase)
+            shift = self._fit_total_shift(record)
+            cc = waveform_correlation(record, shift)
+            vr = 100 * waveform_variance_reduction([record], self.fit_manual_shifts)
+            selection = "Included" if key in selected else "Excluded"
+            values = (
+                record.station, record.phase, record.distance_deg, record.azimuth_deg,
+                shift, cc, vr, selection,
+            )
+            row = (
+                record.station, record.phase, f"{record.distance_deg:.2f}",
+                f"{record.azimuth_deg:.0f}", f"{shift:+.2f}",
+                f"{cc:.3f}" if math.isfinite(cc) else "—",
+                f"{vr:.1f}" if math.isfinite(vr) else "—", selection,
+            )
+            item = self.fit_metrics.insert("", tk.END, values=row)
+            self._fit_metrics_records[item] = record
+            self._fit_metrics_values[item] = dict(zip(self.fit_metrics["columns"], values))
+
+        fit_vr = waveform_variance_reduction(dataset.records, self.fit_manual_shifts)
+        vr_label = f"{fit_vr:.1%}" if math.isfinite(fit_vr) else "unavailable"
+        station_count = len({record.station for record in dataset.records})
+        self.fit_metrics_summary_var.set(
+            f"{station_count} stations · {len(dataset.records)} fits · "
+            f"Reconstructed waveform VR {vr_label} · {len(selected)} selected for full MT"
+        )
+        self._sort_fit_metrics()
+
+    def _sort_fit_metrics(self, column: str | None = None) -> None:
+        current, descending = self._fit_metrics_order
+        if column is not None:
+            current, descending = column, column == current and not descending
+            self._fit_metrics_order = (current, descending)
+        items = self._fit_metrics_values
+        sortable = [
+            item for item, values in items.items()
+            if not isinstance(values[current], float) or math.isfinite(values[current])
+        ]
+        sortable.sort(key=lambda item: items[item][current], reverse=descending)
+        remaining = items.keys() - set(sortable)
+        for index, item in enumerate(sortable + sorted(remaining)):
+            self.fit_metrics.move(item, "", index)
+
+    def _inspect_fit_metric(self, event: object = None) -> None:
+        if getattr(event, "num", None) == 1:
+            row = self.fit_metrics.identify_row(event.y)
+            if not row:
+                return
+            self.fit_metrics.selection_set(row)
+        selection = self.fit_metrics.selection()
+        dataset = self.fit_dataset
+        if not selection or dataset is None:
+            return
+        record = self._fit_metrics_records[selection[0]]
+        group = next(
+            name for name, columns in self._STATION_FIT_GROUPS.items()
+            if any(phase == record.phase for _, phase in columns)
+        )
+        if self._record_section_figure is not None:
+            self._close_record_sections(return_to_stations=False)
+        self.fit_view_var.set("station by station")
+        self.fit_group_var.set(group)
+        self.fit_stride_var.set("1")
+        self.fit_start_var.set("0")
+        self.fit_duration_var.set("")
+        self._configure_fit_window_selector()
+        stations = self._fit_stations(dataset.records, self._station_fit_columns(dataset))
+        self.fit_station_page = stations.index(record.station) // self._fit_rows_per_page()
+        self.fit_selected_key = (record.station, record.phase)
+        self.results_notebook.select(self.appraisal_tab)
+        self._draw_waveform_fits()
+
     def _on_station_container_configure(self, _: object) -> None:
         self.scroll_canvas.configure(scrollregion=self.scroll_canvas.bbox("all"))
 
     def _on_canvas_configure(self, event: tk.Event) -> None:
         self.scroll_canvas.itemconfigure(self.container_window, width=event.width)
 
-    def _start_build_waveform_fits(self) -> None:
-        if not getattr(self, "fit_has_mpl", False):
+    def _start_build_waveform_fits(self, source: _FitSource) -> None:
+        if not self.fit_has_mpl or self._appraisal_queue is not None or self._full_mt_queue is not None:
             return
-        event_root = self.app_state.event_root
-        if event_root is None:
-            self.fit_status_var.set(
-                "Select or browse an event before building waveform fits."
-            )
+        self._last_fit_attempt = source
+        event_root, inversion_dir, stamps = source
+        if stamps[0] is None:
+            self.fit_status_var.set("Run an inversion to see waveform fits.")
             return
-        inversion_dir = (
-            self.app_state.inversion_dir
-            or event_root / "inversion"
-        )
-        if self._appraisal_queue is not None:
+        missing = [
+            filename for filename, stamp in zip(("config.json", "window_index.json"), stamps[1:])
+            if stamp is None
+        ]
+        if missing:
+            self.fit_status_var.set(f"Saved inversion files are missing ({', '.join(missing)}).")
             return
-        if self.setup_tab.forward_solver_var.get().strip().lower() == "pyfk":
-            try:
-                # cysignals installs process signal handlers during PyFK's
-                # first import, which must happen on Tk's main thread.
+        try:
+            config = json.loads((inversion_dir / "config.json").read_text(encoding="utf-8"))
+            options = config.get("extra_options") or {}
+            if str(options.get("forward_solver", "")).strip().lower() == "pyfk":
+                # cysignals registers process signal handlers on first import.
                 __import__("pyfk")
-            except Exception as exc:
-                self.fit_status_var.set(
-                    f"Could not initialize PyFK on the GUI main thread: {exc}"
-                )
-                return
-        self.fit_event_root = event_root
-        self.fit_inversion_dir = inversion_dir
-        self._appraisal_queue = Queue()
+        except Exception as exc:
+            self.fit_status_var.set(f"Could not prepare the saved forward model. {exc}")
+            return
+
+        queue: Queue = Queue()
+        self._appraisal_queue = queue
         self.build_fit_button.state(["disabled"])
-        self.fit_status_var.set("Preparing the saved forward model...")
+        self.full_mt_button.state(["disabled"])
+        self.fit_status_var.set("Preparing the saved forward model…")
 
         def worker() -> None:
-            assert self._appraisal_queue is not None
             try:
                 dataset = self.appraiser.build(
-                    event_root,
-                    inversion_dir=inversion_dir,
-                    progress=lambda message: self._appraisal_queue.put(
-                        ("progress", message)
-                    ),
+                    event_root, inversion_dir=inversion_dir,
+                    progress=lambda message: queue.put(("progress", message)),
                 )
             except Exception as exc:
-                self._appraisal_queue.put(("error", exc))
+                queue.put(("error", exc))
                 return
-            self._appraisal_queue.put(("result", dataset))
+            queue.put(("result", dataset))
 
         Thread(target=worker, daemon=True).start()
-        self.after(100, self._poll_waveform_fits)
+        self.after(100, self._poll_waveform_fits, source)
 
-    def _poll_waveform_fits(self) -> None:
+    def _poll_waveform_fits(self, source: _FitSource) -> None:
         queue = self._appraisal_queue
         if queue is None:
             return
@@ -2736,56 +2874,55 @@ class InversionResultsSubtab(ttk.Frame):
                 terminal = (kind, value)
                 break
         if terminal is None:
-            if latest_progress is not None:
+            if latest_progress is not None and self._fit_source == source:
                 self.fit_status_var.set(str(latest_progress))
-            self.after(100, self._poll_waveform_fits)
+            self.after(100, self._poll_waveform_fits, source)
             return
-        kind, value = terminal
 
         self._appraisal_queue = None
         self.build_fit_button.state(["!disabled"])
+        self.full_mt_button.state(["!disabled"] if self.fit_dataset else ["disabled"])
+        if source != self._fit_source or source != self._current_fit_source():
+            self.load_saved_results()
+            return
+        kind, value = terminal
         if kind == "error":
             self.fit_status_var.set(f"Could not build waveform fits: {value}")
-            return
-        if not isinstance(value, WaveformFitDataset):
+        elif not isinstance(value, WaveformFitDataset):
             self.fit_status_var.set("Waveform appraisal returned no dataset.")
-            return
-        if value.event_root != self.app_state.event_root:
+        else:
+            if self.fit_dataset is None:
+                self.fit_manual_shifts = load_appraisal_shifts(value.inversion_dir)
+            for record in value.records:
+                key = (record.station, record.phase)
+                if key in self.fit_manual_shifts:
+                    self.fit_manual_shifts[key] = (
+                        record.limit_shift(record.initial_shift_s + self.fit_manual_shifts[key])
+                        - record.initial_shift_s
+                    )
+            self.fit_dataset = value
+            self.full_mt_button.state(["!disabled"])
+            if self._pdf_report_queue is None:
+                self.pdf_report_button.state(["!disabled"])
+            phases = value.phases
+            self.fit_phase_box.configure(values=phases)
+            if self.fit_phase_var.get() not in phases:
+                self.fit_phase_var.set(phases[0] if phases else "")
+            groups = self._available_station_fit_groups(value)
+            self.fit_group_box.configure(values=groups)
+            if self.fit_group_var.get() not in groups:
+                self.fit_group_var.set(groups[0] if groups else "")
+            self._configure_fit_window_selector()
+            self.fit_drag_state = None
+            self._apply_fit_cc_threshold(redraw=False, notify=False)
+            self._draw_waveform_fits()
             self.fit_status_var.set(
-                "Discarded waveform fits because the current event changed."
+                f"{len(value.records)} waveform fits · {value.forward_solver} · "
+                f"{value.source_depth_km:.1f} km depth · {value.waveform_units}"
+                + (f" · {len(value.skipped)} skipped. {value.skipped[0]}" if value.skipped else "")
             )
-            return
-        if value.inversion_dir != self.app_state.inversion_dir:
-            self.fit_status_var.set(
-                "Discarded waveform fits because the current project changed."
-            )
-            return
-
-        self.fit_dataset = value
-        self.fit_event_root = value.event_root
-        self.fit_inversion_dir = value.inversion_dir
-        self.fit_manual_shifts = load_appraisal_shifts(
-            value.inversion_dir
-        )
-        phases = value.phases
-        self.fit_phase_box.configure(values=phases)
-        if self.fit_phase_var.get() not in phases:
-            self.fit_phase_var.set(phases[0])
-        self.fit_selected_key = None
-        self.fit_drag_state = None
-        removed_count = self._apply_fit_cc_threshold(
-            redraw=False,
-            notify=False,
-        )
-        self._draw_waveform_fits()
-        self.fit_status_var.set(
-            f"Built {len(value.records)} fits with {value.forward_solver} "
-            f"at {value.source_depth_km:.1f} km; "
-            f"{len(value.skipped)} skipped; loaded "
-            f"{len(self.fit_manual_shifts)} saved manual adjustments; "
-            f"automatically removed {removed_count} below the CC threshold. "
-            "Zoom with the toolbar, then deactivate pan/zoom to drag red traces."
-        )
+        if self.results_notebook.select() == str(self.metrics_tab):
+            self._refresh_fit_metrics()
 
     def _fit_cc_threshold(self) -> float:
         try:
@@ -2869,12 +3006,16 @@ class InversionResultsSubtab(ttk.Frame):
 
     def _start_full_mt_inversion(self) -> None:
         dataset = self.fit_dataset
-        if dataset is None or dataset.request is None:
+        source = self._fit_source
+        if dataset is None or dataset.request is None or source is None:
             self.fit_status_var.set(
                 "Build waveform fits before performing a full-MT inversion."
             )
             return
-        if self._full_mt_queue is not None:
+        if self._full_mt_queue is not None or self._appraisal_queue is not None:
+            return
+        if source != self._current_fit_source():
+            self.load_saved_results()
             return
 
         selected = self._selected_fit_keys()
@@ -2887,6 +3028,10 @@ class InversionResultsSubtab(ttk.Frame):
             key: self._fit_total_shift(record)
             for record in dataset.records
             if (key := (record.station, record.phase)) in selected
+        }
+        margins = {
+            (record.station, record.phase): record.synthetic_margin_samples for record in dataset.records
+            if (record.station, record.phase) in selected
         }
         threshold = self._fit_cc_threshold()
         removed = sorted(self.fit_excluded_keys)
@@ -2920,6 +3065,7 @@ class InversionResultsSubtab(ttk.Frame):
                     dataset.inversion_dir,
                     window_shifts=shifts,
                     selected_windows=selected,
+                    synthetic_margins=margins,
                     progress=lambda message: queue.put(
                         ("progress", message)
                     ),
@@ -2934,16 +3080,14 @@ class InversionResultsSubtab(ttk.Frame):
                     (
                         result,
                         selection_metadata,
-                        dataset.event_root,
-                        dataset.inversion_dir,
                     ),
                 )
             )
 
         Thread(target=worker, daemon=True).start()
-        self.after(100, self._poll_full_mt_inversion)
+        self.after(100, self._poll_full_mt_inversion, source)
 
-    def _poll_full_mt_inversion(self) -> None:
+    def _poll_full_mt_inversion(self, source: _FitSource) -> None:
         queue = self._full_mt_queue
         if queue is None:
             return
@@ -2960,21 +3104,24 @@ class InversionResultsSubtab(ttk.Frame):
                 terminal = (kind, value)
                 break
         if terminal is None:
-            if latest_progress is not None:
+            if latest_progress is not None and self._fit_source == source:
                 self.fit_status_var.set(str(latest_progress))
-            self.after(100, self._poll_full_mt_inversion)
+            self.after(100, self._poll_full_mt_inversion, source)
             return
 
         self._full_mt_queue = None
         self.full_mt_button.state(["!disabled"])
         self.build_fit_button.state(["!disabled"])
+        if source != self._fit_source or source != self._current_fit_source():
+            self.load_saved_results()
+            return
         kind, value = terminal
         if kind == "error":
             self.fit_status_var.set(f"Full-MT inversion failed: {value}")
             return
         if (
             not isinstance(value, tuple)
-            or len(value) != 4
+            or len(value) != 2
             or not isinstance(value[0], dict)
             or not isinstance(value[1], dict)
         ):
@@ -2983,24 +3130,9 @@ class InversionResultsSubtab(ttk.Frame):
             )
             return
 
-        (
-            result,
-            selection_metadata,
-            result_event_root,
-            result_inversion_dir,
-        ) = value
+        result, selection_metadata = value
         result["channel_selection"] = selection_metadata
-        dataset = self.fit_dataset
-        if (
-            dataset is None
-            or dataset.event_root != result_event_root
-            or dataset.inversion_dir != result_inversion_dir
-        ):
-            self.fit_status_var.set(
-                "Discarded the full-MT result because the project changed."
-            )
-            return
-        results_path = dataset.inversion_dir / "results.json"
+        results_path = source[1] / "results.json"
         try:
             payload = (
                 json.loads(results_path.read_text(encoding="utf-8"))
@@ -3022,6 +3154,11 @@ class InversionResultsSubtab(ttk.Frame):
             )
             return
 
+        # This adds the full-MT summary beside the solution already plotted.
+        self._fit_source = self._current_fit_source()
+        self._last_fit_attempt = self._fit_source
+        if self._loaded_window_source == source:
+            self._loaded_window_source = self._fit_source
         self._load_result_summary(results_path)
         solution = result.get("solution", {})
         variance_reduction = (
@@ -3035,19 +3172,52 @@ class InversionResultsSubtab(ttk.Frame):
             f"variance reduction {variance_reduction * 100.0:.1f}%."
         )
 
+    def _configure_fit_window_selector(self) -> None:
+        view = self.fit_view_var.get()
+        for box, applicable in (
+            (self.fit_group_box, view == "station by station"),
+            (self.fit_phase_box, view == "single phase"),
+        ):
+            if applicable:
+                box.configure(state="readonly" if self.fit_dataset else "disabled")
+                box.grid()
+            else:
+                box.grid_remove()
+
     def _on_fit_view_changed(self) -> None:
-        station_view = self.fit_view_var.get() == "station by station"
-        self.fit_phase_box.configure(
-            state=(
-                "disabled"
-                if station_view
-                or self.fit_view_var.get() == "all record sections"
-                else "readonly"
-            )
-        )
-        if station_view:
-            self.fit_station_page = 0
-        self._draw_waveform_fits()
+        if self.fit_view_var.get() == "station by station":
+            self._close_record_sections(return_to_stations=False)
+        self._configure_fit_window_selector()
+        self._reset_fit_station_page()
+
+    def _open_record_sections(self) -> None:
+        if self.fit_dataset is None:
+            self.fit_status_var.set("Load waveform fits to open record sections.")
+            return
+        if self.fit_view_var.get() == "station by station":
+            self.fit_view_var.set("all record sections")
+        self._on_fit_view_changed()
+        if self._record_section_figure is not None:
+            self._record_section_figure.lift()
+
+    def _close_record_sections(self, *, return_to_stations: bool = True) -> None:
+        view = self._record_section_figure
+        self._record_section_figure = None
+        if view is not None:
+            self.fit_drag_state = None
+            view.destroy()
+        if return_to_stations:
+            self.fit_view_var.set("station by station")
+            self._configure_fit_window_selector()
+            self._draw_waveform_fits()
+
+    def _set_record_section_phase(self, phase: str) -> None:
+        if phase == "All windows":
+            self.fit_view_var.set("all record sections")
+        else:
+            self.fit_phase_var.set(phase)
+            self.fit_view_var.set("single phase")
+        self._on_fit_view_changed()
 
     def _reset_fit_station_page(self) -> None:
         self.fit_station_page = 0
@@ -3091,16 +3261,19 @@ class InversionResultsSubtab(ttk.Frame):
         dataset = self.fit_dataset
         if dataset is None:
             self._configure_fit_axes([""])
+            self.fit_artists.clear()
+            self.fit_axis_records.clear()
+            self.fit_cell_records.clear()
+            self.fit_cell_annotations.clear()
             self.fit_page_var.set("No station page loaded")
-            self.fit_axis.set_title(
-                "Press Build / Reload Fits to generate saved-solution synthetics"
-            )
+            self.fit_axis.set_axis_off()
+            self.fit_axis.set_title("Waveform fits appear here for the saved solution")
             self.fit_canvas.draw_idle()
             return
 
         try:
             stride = max(1, int(round(float(self.fit_stride_var.get()))))
-        except ValueError:
+        except (OverflowError, ValueError):
             stride = 1
             self.fit_stride_var.set("1")
         try:
@@ -3117,6 +3290,8 @@ class InversionResultsSubtab(ttk.Frame):
             self.fit_y_mode_var.set(mode)
         try:
             start_s = float(self.fit_start_var.get())
+            if not math.isfinite(start_s):
+                raise ValueError
         except ValueError:
             start_s = 0.0
             self.fit_start_var.set("0")
@@ -3155,81 +3330,80 @@ class InversionResultsSubtab(ttk.Frame):
             self.fit_status_var.set("No saved inversion record sections are available.")
             return
 
-        self.fit_page_var.set("Station paging is inactive in this view")
-        self._configure_fit_axes(phases)
+        view = self._record_section_figure
+        if view is None:
+            view = RecordSectionFigure(self)
+            self._record_section_figure = view
+            view.protocol("WM_DELETE_WINDOW", self._close_record_sections)
+            view.phase_selector.bind(
+                "<<ComboboxSelected>>", lambda _: self._set_record_section_phase(view.phase.get()),
+            )
+            view.save_button.configure(command=self._save_fit_shifts)
+            view.canvas.mpl_connect("pick_event", lambda event: self._on_fit_pick(event, view))
+            view.canvas.mpl_connect("motion_notify_event", lambda event: self._on_fit_drag(event, view))
+            view.canvas.mpl_connect("button_release_event", lambda event: self._on_fit_release(event, view))
+        view.phase_selector.configure(values=["All windows", *dataset.phases])
+        view.phase.set("All windows" if all_sections else phases[0])
+
+        self.fit_page_var.set("Record sections are open in a separate window")
         self.fit_drag_state = None
-        self.fit_artists.clear()
-        self.fit_axis_records.clear()
-        self.fit_cell_annotations.clear()
-        self.fit_cell_records.clear()
-        self.fit_display_records = []
-        for phase in phases:
-            axis = self.fit_axes[phase]
+        axes = view.make_axes(phases, dataset)
+        for phase, axis in axes.items():
             records = sorted(
-                (
-                    record
-                    for record in dataset.records
-                    if record.phase == phase
-                    and (
-                        record.station,
-                        record.phase,
-                    ) not in self.fit_excluded_keys
-                ),
+                (record for record in dataset.records if record.phase == phase),
                 key=lambda record: (record.distance_deg, record.station),
             )[::stride]
-            self.fit_axis_records[axis] = records
-            self.fit_display_records.extend(records)
+            view.axis_records[axis] = records
             if not records:
-                axis.set_title(f"{phase}: no records")
+                axis.set_title(f"{phase} has no records")
                 axis.set_axis_off()
                 continue
             self._draw_fit_record_section(
-                axis,
-                records,
-                scale_factor=scale_factor,
-                mode=mode,
-                start_s=start_s,
-                duration_s=duration_s,
+                axis, records, scale_factor=scale_factor, mode=mode,
+                start_s=start_s, duration_s=duration_s, artists=view.artists,
             )
+        self._update_fit_title(view)
+        view.figure.suptitle(
+            f"{dataset.solution_label}  |  {dataset.forward_solver} · "
+            f"{dataset.source_depth_km:g} km · {dataset.waveform_units}",
+            fontsize=11,
+        )
+        view.canvas.draw_idle()
 
-        self._update_fit_title()
-        if all_sections:
-            self.fit_figure.suptitle(
-                f"{dataset.solution_label} | observations black, synthetics red",
-                fontsize=11,
-            )
-            self.fit_figure.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
-        else:
-            self.fit_figure.tight_layout()
-        self.fit_canvas.draw_idle()
-
-    def _station_fit_columns(
-        self,
-        dataset: WaveformFitDataset,
-    ) -> list[tuple[str, str | None]]:
+    def _available_station_fit_groups(self, dataset: WaveformFitDataset) -> list[str]:
         available = set(dataset.phases)
-        if available.intersection(
-            {"Regional_z", "Regional_r", "Regional_t"}
-        ):
-            return [
-                ("Z", "Regional_z"),
-                ("R", "Regional_r"),
-                ("T", "Regional_t"),
-            ]
-        if available.intersection({"Rayleigh_z", "Love_t"}):
-            return [
-                ("Z", "Rayleigh_z"),
-                ("R", None),
-                ("T", "Love_t"),
-            ]
-        if available.intersection({"Sz", "Sr", "St"}):
-            return [("Z", "Sz"), ("R", "Sr"), ("T", "St")]
-        return [("Z", "Pz"), ("R", "Pr"), ("T", None)]
+        return [
+            name for name, columns in self._STATION_FIT_GROUPS.items()
+            if any(phase in available for _, phase in columns)
+        ]
+
+    def _station_fit_columns(self, dataset: WaveformFitDataset) -> list[tuple[str, str]]:
+        groups = self._available_station_fit_groups(dataset)
+        if not groups:
+            return []
+        group_var = getattr(self, "fit_group_var", None)
+        group = group_var.get() if group_var is not None else groups[0]
+        if group not in groups:
+            group = groups[0]
+        return [
+            (label, phase) for label, phase in self._STATION_FIT_GROUPS[group]
+            if phase in dataset.phases
+        ]
+
+    @staticmethod
+    def _fit_stations(
+        records: list[WaveformFitRecord], columns: list[tuple[str, str]],
+    ) -> list[str]:
+        phases = {phase for _, phase in columns}
+        distances = {
+            record.station: record.distance_deg for record in records if record.phase in phases
+        }
+        return sorted(distances, key=lambda station: (distances[station], station))
 
     def _fit_rows_per_page(self) -> int:
         try:
             rows = int(round(float(self.fit_rows_per_page_var.get())))
-        except ValueError:
+        except (OverflowError, ValueError):
             rows = 8
         rows = min(20, max(1, rows))
         self.fit_rows_per_page_var.set(str(rows))
@@ -3245,11 +3419,7 @@ class InversionResultsSubtab(ttk.Frame):
         duration_s: float | None,
     ) -> None:
         columns = self._station_fit_columns(dataset)
-        phase_names = {
-            phase
-            for _, phase in columns
-            if phase is not None
-        }
+        phase_names = {phase for _, phase in columns}
         records = [
             record
             for record in dataset.records
@@ -3262,13 +3432,7 @@ class InversionResultsSubtab(ttk.Frame):
         station_meta: dict[str, WaveformFitRecord] = {}
         for record in records:
             station_meta.setdefault(record.station, record)
-        stations = sorted(
-            station_meta,
-            key=lambda station: (
-                station_meta[station].distance_deg,
-                station,
-            ),
-        )[::stride]
+        stations = self._fit_stations(records, columns)[::stride]
 
         rows_per_page = self._fit_rows_per_page()
         page_count = max(
@@ -3300,11 +3464,12 @@ class InversionResultsSubtab(ttk.Frame):
             self.fit_page_var.set("No matching stations")
             return
 
+        station_column = len(columns)
         grid = self.fit_figure.add_gridspec(
             len(page_stations) + 1,
-            4,
+            station_column + 1,
             height_ratios=[0.28] + [1.0] * len(page_stations),
-            width_ratios=[1.0, 1.0, 1.0, 0.34],
+            width_ratios=[1.0] * station_column + [0.34],
             hspace=0.10,
             wspace=0.08,
         )
@@ -3321,7 +3486,7 @@ class InversionResultsSubtab(ttk.Frame):
                 fontsize=16,
                 fontweight="bold",
             )
-        meta_header = self.fit_figure.add_subplot(grid[0, 3])
+        meta_header = self.fit_figure.add_subplot(grid[0, station_column])
         meta_header.set_axis_off()
         meta_header.text(
             0.0,
@@ -3341,9 +3506,9 @@ class InversionResultsSubtab(ttk.Frame):
                     grid[row_index, column_index]
                 )
                 axis.set_facecolor("white")
-                key = (station, phase) if phase is not None else None
-                record = lookup.get(key) if key is not None else None
-                self.fit_axes[key or (station, f"missing-{column_index}")] = axis
+                key = (station, phase)
+                record = lookup.get(key)
+                self.fit_axes[key] = axis
                 if record is None:
                     self._style_station_fit_axis(
                         axis,
@@ -3371,9 +3536,10 @@ class InversionResultsSubtab(ttk.Frame):
                     scale_factor=scale_factor,
                     start_s=start_s,
                     duration_s=duration_s,
+                    show_ticks=row_index == len(page_stations),
                 )
 
-            meta_axis = self.fit_figure.add_subplot(grid[row_index, 3])
+            meta_axis = self.fit_figure.add_subplot(grid[row_index, station_column])
             meta_axis.set_axis_off()
             meta_axis.text(
                 0.0,
@@ -3389,15 +3555,18 @@ class InversionResultsSubtab(ttk.Frame):
 
         self.fit_axis = next(iter(self.fit_axes.values()))
         self.fit_figure.suptitle(
-            f"{dataset.solution_label}  |  observed blue, synthetic red",
+            f"{dataset.solution_label}  |  {dataset.forward_solver} · "
+            f"{dataset.source_depth_km:g} km · {dataset.waveform_units}\n"
+            "Observed in blue · Synthetic in red · Excluded from full MT in gray",
             fontsize=10,
             y=0.995,
         )
+        self.fit_figure.supxlabel("Time after window start (s)", fontsize=9, y=0.01)
         self.fit_figure.subplots_adjust(
-            left=0.025,
+            left=0.035,
             right=0.985,
-            top=0.94,
-            bottom=0.025,
+            top=0.89,
+            bottom=0.10,
         )
         toolbar = getattr(self, "fit_toolbar", None)
         if toolbar is not None:
@@ -3417,23 +3586,19 @@ class InversionResultsSubtab(ttk.Frame):
         scale_factor: float,
         start_s: float,
         duration_s: float | None,
+        show_ticks: bool = False,
     ) -> None:
         key = (record.station, record.phase)
         excluded = key in self.fit_excluded_keys
         if excluded:
             axis.set_facecolor("#fff0ed")
         observed_peak = self._finite_peak(record.observed)
-        synthetic_peak = self._finite_peak(record.synthetic)
+        synthetic_support = record.extended_synthetic if record.extended_synthetic is not None else record.synthetic
+        synthetic_peak = self._finite_peak(synthetic_support)
         normalizer = max(observed_peak, synthetic_peak, 1.0e-30)
         observed_y = scale_factor * record.observed / normalizer
-        synthetic_y = scale_factor * record.synthetic / normalizer
-        manual_shift = float(
-            self.fit_manual_shifts.get(
-                (record.station, record.phase),
-                0.0,
-            )
-        )
-        total_shift = record.initial_shift_s + manual_shift
+        shifted = shift_synthetic_fixed_support(record, self._fit_total_shift(record))
+        synthetic_y = scale_factor * shifted / normalizer
 
         axis.axhline(0.0, color="#d5d5d5", linewidth=0.45, zorder=1)
         axis.plot(
@@ -3445,7 +3610,7 @@ class InversionResultsSubtab(ttk.Frame):
             zorder=2,
         )
         synthetic_line = axis.plot(
-            record.time_s + total_shift,
+            record.time_s,
             synthetic_y,
             linewidth=0.8,
             zorder=3,
@@ -3488,15 +3653,12 @@ class InversionResultsSubtab(ttk.Frame):
         self.fit_cell_annotations[
             key
         ] = annotation
-        maximum_time = max(
-            float(record.time_s[-1]),
-            float(record.time_s[-1]) + total_shift,
-        )
         self._style_station_fit_axis(
             axis,
             start_s=start_s,
             duration_s=duration_s,
-            maximum_time=maximum_time,
+            maximum_time=float(record.time_s[-1]),
+            show_ticks=show_ticks,
         )
 
     def _style_station_fit_axis(
@@ -3506,6 +3668,7 @@ class InversionResultsSubtab(ttk.Frame):
         start_s: float,
         duration_s: float | None,
         maximum_time: float,
+        show_ticks: bool = False,
     ) -> None:
         end_s = (
             start_s + duration_s
@@ -3516,7 +3679,13 @@ class InversionResultsSubtab(ttk.Frame):
             end_s = start_s + 1.0
         axis.set_xlim(start_s, end_s)
         axis.set_ylim(-1.2, 1.2)
-        axis.set_xticks([])
+        if show_ticks:
+            from matplotlib.ticker import MaxNLocator
+
+            axis.xaxis.set_major_locator(MaxNLocator(nbins=5))
+            axis.tick_params(axis="x", labelsize=7, length=2, pad=1)
+        else:
+            axis.set_xticks([])
         axis.set_yticks([])
         for spine in axis.spines.values():
             spine.set_visible(False)
@@ -3554,12 +3723,14 @@ class InversionResultsSubtab(ttk.Frame):
             if math.isfinite(correlation)
             else "n/a"
         )
+        vr = waveform_variance_reduction([record], self.fit_manual_shifts)
+        vr_text = f"{vr:.0%}" if math.isfinite(vr) else "n/a"
         removed_text = (
             "\nREMOVED"
             if (record.station, record.phase) in self.fit_excluded_keys
             else ""
         )
-        return f"{total_shift:+.2f}\n{correlation_text}{removed_text}"
+        return f"{total_shift:+.2f} s\nCC {correlation_text} · VR {vr_text}{removed_text}"
 
     @staticmethod
     def _fit_correlation(
@@ -3616,6 +3787,7 @@ class InversionResultsSubtab(ttk.Frame):
         mode: str,
         start_s: float,
         duration_s: float | None,
+        artists: dict,
     ) -> None:
         if mode == "distance_deg":
             unique_distances = sorted(
@@ -3652,15 +3824,13 @@ class InversionResultsSubtab(ttk.Frame):
             )
             baselines.append(baseline)
             station_labels.append(record.station)
-            total_shift = record.initial_shift_s + float(
-                self.fit_manual_shifts.get(
-                    (record.station, record.phase),
-                    0.0,
-                )
+            shift = self._fit_total_shift(record)
+            synthetic_support = (
+                record.extended_synthetic if record.extended_synthetic is not None else record.synthetic
             )
             normalizer = max(
-                float(np.max(np.abs(record.observed))),
-                float(np.max(np.abs(record.synthetic))),
+                self._finite_peak(record.observed),
+                self._finite_peak(synthetic_support),
                 1.0e-30,
             )
             observed_y = (
@@ -3669,23 +3839,24 @@ class InversionResultsSubtab(ttk.Frame):
             )
             synthetic_y = (
                 baseline
-                + amplitude * record.synthetic / normalizer
+                + amplitude * shift_synthetic_fixed_support(record, shift) / normalizer
             )
             axis.plot(
                 record.time_s,
                 observed_y,
                 color="black",
                 linewidth=0.5,
+                alpha=0.35 if (record.station, record.phase) in self.fit_excluded_keys else 1.0,
                 zorder=2,
             )
             synthetic_line = axis.plot(
-                record.time_s + total_shift,
+                record.time_s,
                 synthetic_y,
                 linewidth=0.8,
                 zorder=3,
                 picker=6,
             )[0]
-            self.fit_artists[synthetic_line] = {
+            artists[synthetic_line] = {
                 "record": record,
                 "baseline": baseline,
                 "normalizer": normalizer,
@@ -3699,11 +3870,7 @@ class InversionResultsSubtab(ttk.Frame):
                     record.phase,
                 ) == self.fit_selected_key,
             )
-            maximum_time = max(
-                maximum_time,
-                float(record.time_s[-1]),
-                float(record.time_s[-1]) + total_shift,
-            )
+            maximum_time = max(maximum_time, float(record.time_s[-1]))
 
         end_s = (
             start_s + duration_s
@@ -3743,142 +3910,104 @@ class InversionResultsSubtab(ttk.Frame):
         axis.grid(axis="x", color="#dedede", linewidth=0.55)
         axis.plot([], [], color="black", linewidth=0.8, label="Observed")
         axis.plot([], [], color="C3", linewidth=1.0, label="Synthetic")
+        if any((record.station, record.phase) in self.fit_excluded_keys for record in records):
+            axis.plot([], [], color="#9b9b9b", linewidth=1.0, label="Excluded from full MT")
         axis.legend(loc="upper right", fontsize=7)
 
-    def _update_fit_title(self) -> None:
-        dataset = self.fit_dataset
-        if dataset is None:
-            return
-        if self.fit_view_var.get() == "station by station":
+    def _update_fit_title(self, view: RecordSectionFigure | None = None) -> None:
+        if view is None:
             for key, annotation in self.fit_cell_annotations.items():
                 record = self.fit_cell_records.get(key)
                 if record is not None:
                     annotation.set_text(self._fit_cell_annotation(record))
             return
-        all_sections = self.fit_view_var.get() == "all record sections"
-        for phase, axis in self.fit_axes.items():
-            records = self.fit_axis_records.get(axis, [])
+        for axis, records in view.axis_records.items():
             if not records:
                 continue
-            variance_reduction = waveform_variance_reduction(
-                records,
-                self.fit_manual_shifts,
-            )
-            adjusted = sum(
-                1
-                for record in records
-                if abs(
-                    self.fit_manual_shifts.get(
-                        (record.station, record.phase),
-                        0.0,
-                    )
-                )
-                > 1.0e-12
-            )
-            vr_text = (
-                f"{variance_reduction * 100.0:.1f}%"
-                if math.isfinite(variance_reduction)
-                else "unavailable"
-            )
-            title = (
-                f"{phase} | {len(records)} traces | VR {vr_text} | "
-                f"{adjusted} adjusted"
-            )
-            if not all_sections:
-                title += f"\n{dataset.solution_label}"
-            axis.set_title(title, fontsize=9 if all_sections else 10)
+            vr = waveform_variance_reduction(records, self.fit_manual_shifts)
+            text = f"{vr:.1%}" if math.isfinite(vr) else "unavailable"
+            axis.set_title(f"{records[0].phase} | {len(records)} traces | Fit VR {text}", fontsize=9)
 
-    def _on_fit_pick(self, event: object) -> None:
+    def _on_fit_pick(self, event: object, view: RecordSectionFigure | None = None) -> None:
+        artist = getattr(event, "artist", None)
+        artists = self.fit_artists if view is None else view.artists
+        canvas = self.fit_canvas if view is None else view.canvas
+        status = self.fit_status_var if view is None else view.status
+        toolbar = self.fit_toolbar if view is None else view.toolbar
+        if getattr(toolbar, "mode", ""):
+            return
+        if view is not None and artist in view.station_artists and len(event.ind):
+            station = view.station_artists[artist][int(event.ind[0])]
+            visible = 0
+            for line, info in artists.items():
+                record = info["record"]
+                selected = record.station == station
+                self._style_fit_synthetic_line(line, record, selected=selected)
+                visible += int(selected)
+            status.set(f"{station} · {visible} displayed waveform windows")
+            canvas.draw_idle()
+            return
         if not self.fit_drag_enabled_var.get():
             return
-        if getattr(self.fit_toolbar, "mode", ""):
-            self.fit_status_var.set(
-                "Deactivate toolbar pan/zoom before dragging a synthetic."
-            )
-            return
-        artist = getattr(event, "artist", None)
-        info = self.fit_artists.get(artist)
+        info = artists.get(artist)
         mouse_event = getattr(event, "mouseevent", None)
         mouse_x = getattr(mouse_event, "xdata", None)
         if info is None or mouse_x is None:
             return
         record = info["record"]
-        if not isinstance(record, WaveformFitRecord):
-            return
         key = (record.station, record.phase)
         manual_shift = float(self.fit_manual_shifts.get(key, 0.0))
         self.fit_selected_key = key
-        for line, line_info in self.fit_artists.items():
-            line_record = line_info.get("record")
-            if isinstance(line_record, WaveformFitRecord):
-                self._style_fit_synthetic_line(
-                    line,
-                    line_record,
-                    selected=line is artist,
-                )
+        for line, line_info in artists.items():
+            self._style_fit_synthetic_line(line, line_info["record"], selected=line is artist)
         self.fit_drag_state = {
             "artist": artist,
             "record": record,
+            "view": view,
             "press_x": float(mouse_x),
             "start_manual_shift_s": manual_shift,
         }
-        total_shift = record.initial_shift_s + manual_shift
-        self.fit_status_var.set(
-            f"Selected {record.station} {record.phase}: saved shift "
-            f"{record.initial_shift_s:+.2f} s, manual "
-            f"{manual_shift:+.2f} s, total {total_shift:+.2f} s."
-        )
-        self.fit_canvas.draw_idle()
+        status.set(f"{record.station} {record.phase} · synthetic shift {self._fit_total_shift(record):+.2f} s")
+        canvas.draw_idle()
 
-    def _on_fit_drag(self, event: object) -> None:
+    def _on_fit_drag(self, event: object, view: RecordSectionFigure | None = None) -> None:
         state = self.fit_drag_state
-        if state is None:
+        if state is None or state["view"] is not view:
             return
         mouse_x = getattr(event, "xdata", None)
         record = state["record"]
         artist = state["artist"]
-        if (
-            mouse_x is None
-            or getattr(event, "inaxes", None)
-            is not getattr(artist, "axes", None)
-        ):
+        if mouse_x is None or getattr(event, "inaxes", None) is not artist.axes:
             return
-        if not isinstance(record, WaveformFitRecord):
-            return
-        manual_shift = float(state["start_manual_shift_s"]) + (
-            float(mouse_x) - float(state["press_x"])
-        )
+        manual_shift = float(state["start_manual_shift_s"]) + (float(mouse_x) - float(state["press_x"]))
         key = (record.station, record.phase)
-        self.fit_manual_shifts[key] = manual_shift
-        total_shift = record.initial_shift_s + manual_shift
-        artist.set_xdata(record.time_s + total_shift)
-        annotation = self.fit_cell_annotations.get(key)
-        if annotation is not None:
-            annotation.set_text(self._fit_cell_annotation(record))
-        self.fit_status_var.set(
-            f"Dragging {record.station} {record.phase}: total synthetic "
-            f"shift {total_shift:+.2f} s "
-            f"(manual {manual_shift:+.2f} s)."
-        )
-        self.fit_canvas.draw_idle()
+        total_shift = record.limit_shift(record.initial_shift_s + manual_shift)
+        self.fit_manual_shifts[key] = total_shift - record.initial_shift_s
+        artists = self.fit_artists if view is None else view.artists
+        canvas = self.fit_canvas if view is None else view.canvas
+        status = self.fit_status_var if view is None else view.status
+        info = artists[artist]
+        shifted = shift_synthetic_fixed_support(record, total_shift)
+        artist.set_ydata(info["baseline"] + info["amplitude"] * shifted / info["normalizer"])
+        if view is None and key in self.fit_cell_annotations:
+            self.fit_cell_annotations[key].set_text(self._fit_cell_annotation(record))
+        status.set(f"{record.station} {record.phase} · synthetic shift {total_shift:+.2f} s")
+        canvas.draw_idle()
 
-    def _on_fit_release(self, _: object) -> None:
-        if self.fit_drag_state is None:
+    def _on_fit_release(self, _: object, view: RecordSectionFigure | None = None) -> None:
+        state = self.fit_drag_state
+        if state is None or state["view"] is not view:
             return
-        record = self.fit_drag_state["record"]
+        record = state["record"]
         self.fit_drag_state = None
-        self._update_fit_title()
-        if isinstance(record, WaveformFitRecord):
-            key = (record.station, record.phase)
-            manual = float(self.fit_manual_shifts.get(key, 0.0))
-            total = record.initial_shift_s + manual
-            self.fit_status_var.set(
-                f"Adjusted {record.station} {record.phase}: saved "
-                f"{record.initial_shift_s:+.2f} s + manual "
-                f"{manual:+.2f} s = total {total:+.2f} s. "
-                "Press Save Shifts to persist this appraisal."
-            )
-        self.fit_canvas.draw_idle()
+        self._update_fit_title(view)
+        status = self.fit_status_var if view is None else view.status
+        canvas = self.fit_canvas if view is None else view.canvas
+        status.set(
+            f"{record.station} {record.phase} · synthetic shift {self._fit_total_shift(record):+.2f} s. "
+            "Press Save Shifts to keep this adjustment."
+        )
+        canvas.draw_idle()
 
     def _reset_selected_fit_shift(self) -> None:
         if self.fit_selected_key is None:
@@ -3912,42 +4041,131 @@ class InversionResultsSubtab(ttk.Frame):
         except Exception as exc:
             self.fit_status_var.set(f"Could not save appraisal shifts: {exc}")
             return
-        self.fit_status_var.set(
-            f"Saved {len(self.fit_manual_shifts)} manual appraisal "
-            f"adjustments to {path}. The inversion result was not modified."
-        )
+        message = f"Saved {len(self.fit_manual_shifts)} manual appraisal adjustments to {path.name}."
+        self.fit_status_var.set(message)
+        view = self._record_section_figure
+        if view is not None:
+            view.status.set(message)
 
-    def load_saved_results(self) -> None:
+    def _start_pdf_report(self) -> None:
+        dataset = self.fit_dataset
+        if dataset is None or dataset.request is None or self._pdf_report_queue is not None:
+            return
+        if self._fit_source != self._current_fit_source():
+            self.load_saved_results()
+            return
+        selected = filedialog.asksaveasfilename(
+            parent=self, title="Save PyFocal Inversion Report", defaultextension=".pdf",
+            filetypes=[("PDF report", "*.pdf")], initialdir=dataset.inversion_dir,
+            initialfile=f"{dataset.request.event.event_key}_inversion_report.pdf",
+        )
+        if not selected:
+            return
+        from pyfocal.gui.pdf_report import save_inversion_pdf
+
+        destination = Path(selected)
+        queue: Queue = Queue()
+        self._pdf_report_queue = queue
+        self.pdf_report_button.state(["disabled"])
+        self.fit_status_var.set("Preparing vector figures and inversion tables…")
+
+        def export() -> None:
+            try:
+                save_inversion_pdf(dataset, destination)
+            except Exception as exc:
+                queue.put(exc)
+            else:
+                queue.put(destination)
+
+        Thread(target=export, daemon=True).start()
+        self.after(100, self._poll_pdf_report)
+
+    def _poll_pdf_report(self) -> None:
+        queue = self._pdf_report_queue
+        if queue is None:
+            return
+        try:
+            result = queue.get_nowait()
+        except Empty:
+            self.after(100, self._poll_pdf_report)
+            return
+        self._pdf_report_queue = None
+        if self.fit_dataset is not None:
+            self.pdf_report_button.state(["!disabled"])
+        if isinstance(result, Exception):
+            self.fit_status_var.set("Could not create the PDF report.")
+            messagebox.showerror("PDF report failed", str(result), parent=self)
+            return
+        self.fit_status_var.set(f"Saved PDF report to {result}")
+        messagebox.showinfo("PDF report saved", str(result), parent=self)
+
+    def _current_fit_source(self) -> _FitSource | None:
+        event_root = self.app_state.event_root
+        if event_root is None:
+            return None
+        inversion_dir = self.app_state.inversion_dir or event_root / "inversion"
+        stamps: list[tuple[int, int] | None] = []
+        for filename in ("results.json", "config.json", "window_index.json"):
+            try:
+                stat = (inversion_dir / filename).stat()
+            except OSError:
+                stamps.append(None)
+            else:
+                stamps.append((stat.st_mtime_ns, stat.st_size))
+        return event_root, inversion_dir, tuple(stamps)
+
+    def load_saved_results(self, *, reload_fits: bool = False) -> None:
+        source = self._current_fit_source()
+        if source != self._fit_source:
+            if self._record_section_figure is not None:
+                self._close_record_sections(return_to_stations=False)
+                self.fit_view_var.set("station by station")
+            self._fit_source = source
+            self._last_fit_attempt = None
+            self._loaded_window_source = None
+            self.fit_dataset = None
+            self.full_mt_button.state(["disabled"])
+            self.pdf_report_button.state(["disabled"])
+            self.fit_manual_shifts.clear()
+            self.fit_excluded_keys.clear()
+            self.fit_selected_key = None
+            self.fit_drag_state = None
+            self.fit_station_page = 0
+            self.fit_status_var.set("Loading the saved inversion…")
+            self.fit_group_var.set("")
+            self.fit_phase_var.set("")
+            self._update_fit_selection_status()
+            self._configure_fit_window_selector()
+            self._draw_waveform_fits()
+            self._clear_windowed_data()
+            self.results_notebook.select(self.appraisal_tab)
+
+        if source is None:
+            self._clear_result_beachball("No solution")
+            self.solution_var.set("Select an event or open a saved project.")
+            self.fit_status_var.set("Open a saved inversion to see waveform fits.")
+            return
+
+        self._load_result_summary(source[1] / "results.json")
+        if reload_fits or source != self._last_fit_attempt:
+            self._start_build_waveform_fits(source)
+        if self.results_notebook.select() == str(self.metrics_tab):
+            self._refresh_fit_metrics()
+
+    def _clear_windowed_data(self) -> None:
         self.station_windows.clear()
         for child in self.station_container.winfo_children():
             child.destroy()
-        event_root = self.app_state.event_root
-        if event_root is None:
+        self.status_var.set("No windowed data loaded.")
+
+    def _load_windowed_data(self) -> None:
+        self._clear_windowed_data()
+        source = self._current_fit_source()
+        self._loaded_window_source = source
+        if source is None:
             self.status_var.set("Select or browse an event first.")
             return
-        inversion_dir = (
-            self.app_state.inversion_dir
-            or event_root / "inversion"
-        )
-        if (
-            self.fit_event_root is not None
-            and (
-                event_root != self.fit_event_root
-                or inversion_dir != self.fit_inversion_dir
-            )
-        ):
-            self.fit_dataset = None
-            self.fit_manual_shifts.clear()
-            self.fit_excluded_keys.clear()
-            self._update_fit_selection_status()
-            self.fit_selected_key = None
-            self.fit_event_root = None
-            self.fit_inversion_dir = None
-            if getattr(self, "fit_has_mpl", False):
-                self._draw_waveform_fits()
-        results_path = inversion_dir / "results.json"
-        self._load_result_summary(results_path)
-
+        _, inversion_dir, _ = source
         windows_root = inversion_dir / "windows"
         if not windows_root.exists():
             self.status_var.set(

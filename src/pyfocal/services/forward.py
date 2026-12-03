@@ -17,6 +17,19 @@ class ForwardModelError(RuntimeError):
     """Raised when a configured forward solver cannot be prepared."""
 
 
+def require_green_function_coverage(source_time, target_time) -> None:
+    """Reject a synthetic interval that extends beyond the computed Green's function."""
+    tolerance = 1.0e-7  # UTCDateTime arithmetic can round sub-sample timestamps.
+    if (
+        not len(source_time)
+        or target_time[0] < source_time[0] - tolerance
+        or target_time[-1] > source_time[-1] + tolerance
+    ):
+        raise ForwardModelError(
+            "Green's functions do not span the observation window and required lag margins."
+        )
+
+
 def _float_option(options: dict[str, str], key: str, default: float) -> float:
     try:
         return float(options.get(key, default))
@@ -515,6 +528,8 @@ class PyFKForwardSolver:
         component: str,
         kind: str,
         processing_style: str = "pyfocal",
+        *,
+        require_coverage: bool = False,
     ):
         try:
             import numpy as np
@@ -527,6 +542,10 @@ class PyFKForwardSolver:
         for mechanism_basis in basis:
             trace = mechanism_basis[component_index].copy()
             gf_time = float(trace.stats.starttime - origin) + trace.times()
+            if require_coverage:
+                require_green_function_coverage(gf_time, obs_time)
+            low_fill = float(trace.data[0]) if require_coverage else 0.0
+            high_fill = float(trace.data[-1]) if require_coverage else 0.0
             if processing_style == "slu_cps" and phase.startswith("Regional_"):
                 processed = observed.copy()
                 processed.data = np.asarray(
@@ -534,8 +553,8 @@ class PyFKForwardSolver:
                         obs_time,
                         gf_time,
                         trace.data,
-                        left=0.0,
-                        right=0.0,
+                        left=low_fill,
+                        right=high_fill,
                     ),
                     dtype=np.float64,
                 )
@@ -574,8 +593,8 @@ class PyFKForwardSolver:
                         obs_time,
                         gf_time,
                         np.asarray(trace.data, dtype=float),
-                        left=0.0,
-                        right=0.0,
+                        left=float(trace.data[0]) if require_coverage else 0.0,
+                        right=float(trace.data[-1]) if require_coverage else 0.0,
                     )
                 )
         return np.column_stack(columns)

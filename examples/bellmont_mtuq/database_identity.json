@@ -1,0 +1,12 @@
+{
+  "external_model_name": "crust1_cus_mean",
+  "velocity_model": "external",
+  "is_reciprocal": true,
+  "attenuation": true,
+  "period": 2.0,
+  "dt": 0.49969198259483577,
+  "npts": 1601,
+  "planet_radius": 6371000.0,
+  "stf": "gauss_0",
+  "src_shift_samples": 7
+}

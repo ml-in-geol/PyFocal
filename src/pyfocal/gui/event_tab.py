@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tkinter as tk
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from tkinter import messagebox, ttk
 
@@ -160,7 +161,16 @@ class EventSelectionTab(ttk.Frame):
             messagebox.showerror("Catalog error", str(exc))
             return
 
-        self.events = events
+        criteria = {
+            **asdict(query),
+            "provider": type(self.catalog).__name__,
+            "start_time": query.start_time.isoformat(),
+            "end_time": query.end_time.isoformat(),
+        }
+        endpoint = getattr(self.catalog, "BASE_URL", None)
+        if endpoint:
+            criteria["endpoint"] = endpoint
+        self.events = [replace(event, catalog_search=criteria) for event in events]
         self.app_state.set_selected_event(None)
         self.tree.delete(*self.tree.get_children())
         for idx, ev in enumerate(events):

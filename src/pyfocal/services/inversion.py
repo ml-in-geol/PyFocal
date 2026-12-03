@@ -17,8 +17,14 @@ from pyfocal.utils import (
     read_waveform_unit_from_event_root,
     waveform_unit_to_kind,
 )
-from pyfocal.services.forward import ForwardModelError, open_forward_solver
+from pyfocal.services.forward import (
+    ForwardModelError, PyFKForwardSolver, open_forward_solver, require_green_function_coverage,
+)
+from pyfocal.services.waveform_support import sample_lagged_window
 from pyfocal.services.project import save_project_for_inversion
+
+
+DEFAULT_PHASE_RAYLEIGH_REFERENCE_VELOCITY = 4.5
 
 
 class GridSearchError(RuntimeError):
@@ -395,6 +401,13 @@ class InversionEngine:
         payload["event"] = asdict(req.event)
         payload["event"]["origin_time"] = req.event.origin_time.isoformat()
         payload["event_root"] = str(req.event_root)
+        processing_path = req.event_root / "waveforms" / "processing.json"
+        try:
+            processing = json.loads(processing_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            processing = None
+        if isinstance(processing, dict):
+            payload["waveform_processing"] = processing
         (inversion_dir / "config.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
     def _write_result(self, result: InversionResult, inversion_dir: Path, details: dict[str, Any]) -> None:
@@ -476,6 +489,9 @@ class InversionEngine:
         s_win = self._positive_float_opt(req, "s_window_s", 30.0)
         ray_win = self._positive_float_opt(req, "rayleigh_window_s", 120.0)
         love_win = self._positive_float_opt(req, "love_window_s", 120.0)
+        rayleigh_reference_velocity = self._positive_float_opt(
+            req, "phase_rayleigh_reference_velocity_km_s", DEFAULT_PHASE_RAYLEIGH_REFERENCE_VELOCITY,
+        )
         body_wave_position_fraction = min(
             1.0,
             max(0.0, self._float_opt(req, "body_wave_position_fraction", 0.25)),
@@ -859,11 +875,17 @@ class InversionEngine:
                     write_window("Sr", comps.get("R"), s_start, s_win, bands["S"], s_tt)
                     write_window("St", comps.get("T"), s_start, s_win, bands["S"], s_tt)
 
-                surf_start = dist_km / 5.0
                 if use_rayleigh:
-                    write_window("Rayleigh_z", comps.get("Z"), surf_start, ray_win, bands["Rayleigh"], None)
+                    write_window(
+                        "Rayleigh_z", comps.get("Z"), dist_km / rayleigh_reference_velocity,
+                        ray_win, bands["Rayleigh"], None,
+                        {"reference_velocity_km_s": rayleigh_reference_velocity},
+                    )
                 if use_love:
-                    write_window("Love_t", comps.get("T"), surf_start, love_win, bands["Love"], None)
+                    write_window(
+                        "Love_t", comps.get("T"), dist_km / 5.0, love_win, bands["Love"], None,
+                        {"reference_velocity_km_s": 5.0},
+                    )
 
         empty_stations = [station for station, entry in index.items() if not any(name in entry for name in self._WINDOW_COMPONENTS)]
         for station in empty_stations:
@@ -874,6 +896,8 @@ class InversionEngine:
             "windowing_mode": windowing_mode,
             "waveform_units": target_units,
             "distance_range_deg": [minimum_distance_deg, maximum_distance_deg],
+            **({"phase_rayleigh_reference_velocity_km_s": rayleigh_reference_velocity}
+               if windowing_mode == "phase_windows" and use_rayleigh else {}),
             "minimum_coverage_fraction": minimum_coverage,
             "minimum_snr": minimum_snr,
             "noise_window_s": noise_window_s,
@@ -958,6 +982,8 @@ class InversionEngine:
         band_hz: tuple[float, float],
         kind: str,
         processing_style: str,
+        *,
+        require_coverage: bool = False,
     ):
         design_method = getattr(solver, "design_matrix", None)
         if callable(design_method):
@@ -971,6 +997,7 @@ class InversionEngine:
                 self._WINDOW_COMPONENTS[phase],
                 kind,
                 processing_style,
+                **({"require_coverage": require_coverage} if isinstance(solver, PyFKForwardSolver) else {}),
             )
         return self._minson_design_matrix(
             greens,
@@ -980,7 +1007,65 @@ class InversionEngine:
             azimuth_deg,
             band_hz,
             processing_style=processing_style,
+            require_coverage=require_coverage,
         )
+
+    def _prepare_extended_fit_window(
+        self, solver, greens, req, phase, trace, origin, azimuth_deg, band, kind,
+        fit_rate_hz, margin_samples, np,
+    ):
+        """Build the observation and a synthetic basis extended on the same fit grid."""
+        observed = self._trace_array(trace, np)
+        native_delta = float(trace.stats.delta)
+        if len(observed) < 4 or native_delta <= 0.0:
+            raise ForwardModelError("The observation window has fewer than four usable samples.")
+        if not np.isfinite(observed).all():
+            raise ForwardModelError("The observation window has non-finite or gapped samples.")
+
+        delta = 1.0 / fit_rate_hz
+        if math.isclose(native_delta, delta, rel_tol=1.0e-9):
+            delta = native_delta
+        count = int(math.floor((len(observed) - 1) * native_delta / delta + 1.0e-9)) + 1
+        if count < 4:
+            raise ForwardModelError("The observation window has fewer than four fit samples.")
+        native_margin = int(math.ceil(margin_samples * delta / native_delta - 1.0e-9))
+        target = trace
+        if native_margin:
+            target = trace.copy()
+            target.stats.starttime -= native_margin * native_delta
+            target.data = np.zeros(len(observed) + 2 * native_margin, dtype=float)
+        design = self._forward_design_matrix(
+            solver, greens, phase, target, origin, azimuth_deg, band, kind,
+            self._regional_processing_style(req), require_coverage=True,
+        )
+        if (
+            design is None
+            or len(design) != target.stats.npts
+            or not np.isfinite(design).all()
+        ):
+            raise ForwardModelError("The Green's-function window has missing or invalid samples.")
+        if delta == native_delta:
+            return design, observed, delta
+        native_time = np.arange(len(observed), dtype=float) * native_delta
+        target_time = np.arange(count, dtype=float) * delta
+        observed = np.interp(target_time, native_time, observed)
+        source_time = (np.arange(len(design), dtype=float) - native_margin) * native_delta
+        target_time = np.arange(-margin_samples, count + margin_samples, dtype=float) * delta
+        design = np.column_stack([
+            np.interp(target_time, source_time, column) for column in design.T
+        ])
+        return design, observed, delta
+
+    @staticmethod
+    def _fit_margin_samples(seconds: float, fit_rate_hz: float) -> int:
+        return max(0, math.ceil(seconds * fit_rate_hz - 1.0e-9))
+
+    def _p_pick_margin(self, metadata, phase: str, max_s: float) -> float:
+        try:
+            value = abs(float(metadata.get(phase, {})["anchor_shift_s"]))
+        except (KeyError, TypeError, ValueError):
+            return 0.0
+        return value if math.isfinite(value) and value <= max_s else 0.0
 
     def run_aligned_full_moment_tensor(
         self,
@@ -989,6 +1074,7 @@ class InversionEngine:
         *,
         window_shifts: dict[tuple[str, str], float],
         selected_windows: set[tuple[str, str]],
+        synthetic_margins: dict[tuple[str, str], int] | None = None,
         progress: Callable[[str], None] | None = None,
         forward_solver: Any | None = None,
     ) -> dict[str, Any]:
@@ -998,6 +1084,7 @@ class InversionEngine:
             inversion_dir,
             fixed_window_shifts=window_shifts,
             selected_windows=selected_windows,
+            synthetic_margins=synthetic_margins,
             progress=progress,
             forward_solver_override=forward_solver,
         )
@@ -1011,6 +1098,7 @@ class InversionEngine:
             dict[tuple[str, str], float] | None
         ) = None,
         selected_windows: set[tuple[str, str]] | None = None,
+        synthetic_margins: dict[tuple[str, str], int] | None = None,
         progress: Callable[[str], None] | None = None,
         forward_solver_override: Any | None = None,
     ) -> dict[str, Any]:
@@ -1036,6 +1124,7 @@ class InversionEngine:
             enable_full_mt()
         fixed_alignment = fixed_window_shifts is not None
         fixed_window_shifts = dict(fixed_window_shifts or {})
+        synthetic_margins = synthetic_margins or {}
         selected_windows = (
             set(selected_windows)
             if selected_windows is not None
@@ -1158,35 +1247,29 @@ class InversionEngine:
 
             records: list[dict[str, Any]] = []
             for phase, tr in traces:
-                design = self._forward_design_matrix(
-                    forward_solver,
-                    greens,
-                    phase,
-                    tr,
-                    origin,
-                    azimuth_deg,
-                    self._band_for_window(req, phase),
-                    kind,
-                    self._regional_processing_style(req),
-                )
-                if design is None:
-                    station_errors.append(f"{station} {phase}: invalid Green's-function window")
+                key = (station, phase)
+                if fixed_alignment:
+                    margin_s = abs(fixed_window_shifts.get(key, 0.0))
+                elif phase in self._ALIGNMENT_WINDOWS:
+                    margin_s = max_shift_s
+                elif p_alignment_mode == "phase_pick_anchored" and phase in {"Pz", "Pr"}:
+                    margin_s = self._p_pick_margin(meta, phase, p_max_shift_s)
+                else:
+                    margin_s = 0.0
+                margin = max(self._fit_margin_samples(margin_s, fit_sample_rate_hz),
+                             synthetic_margins.get(key, 0))
+                try:
+                    design, observed, delta_s = self._prepare_extended_fit_window(
+                        forward_solver, greens, req, phase, tr, origin, azimuth_deg,
+                        self._band_for_window(req, phase), kind, fit_sample_rate_hz, margin, np,
+                    )
+                except ForwardModelError as exc:
+                    station_errors.append(f"{station} {phase}: {exc}")
                     continue
-                observed = self._trace_array(tr, np)
-                valid = (
-                    np.isfinite(observed)
-                    & np.all(np.isfinite(design), axis=1)
-                )
-                if not valid.all():
-                    station_errors.append(f"{station} {phase}: non-finite or gapped samples")
-                    continue
-                if len(observed) < 4:
-                    continue
-                design, observed, delta_s = self._resample_grid_fit_data(
-                    design, observed, float(tr.stats.delta), fit_sample_rate_hz, np
-                )
-                if len(observed) >= 4:
-                    records.append({"phase": phase, "design": design, "observed": observed, "delta_s": delta_s})
+                records.append({
+                    "phase": phase, "design": design, "observed": observed, "delta_s": delta_s,
+                    "margin_samples": margin, "synthetic_margin_samples": margin,
+                })
             if not records:
                 continue
             if (
@@ -1223,16 +1306,10 @@ class InversionEngine:
                 design = record["design"]
                 observed = record["observed"]
                 key = (station, record["phase"])
+                lag_s = 0.0
                 if fixed_alignment:
-                    fixed_shift_s = float(
-                        fixed_window_shifts.get(key, 0.0)
-                    )
-                    design = self._shift_fixed_support_seconds(
-                        design,
-                        fixed_shift_s,
-                        record["delta_s"],
-                        np,
-                    )
+                    fixed_shift_s = float(fixed_window_shifts.get(key, 0.0))
+                    lag_s = fixed_shift_s
                     fixed_shift_details.append(
                         {
                             "station": station,
@@ -1241,8 +1318,10 @@ class InversionEngine:
                         }
                     )
                 elif record["phase"] in self._ALIGNMENT_WINDOWS:
-                    lag = int(round(shift_s / record["delta_s"]))
-                    design = self._shift_fixed_support(design, lag, np)
+                    lag_s = shift_s
+                design = sample_lagged_window(
+                    design, len(observed), record["margin_samples"], lag_s / record["delta_s"],
+                )
                 if len(observed) < 4:
                     continue
                 design_rows.append(design)
@@ -1253,6 +1332,7 @@ class InversionEngine:
                         "station": station,
                         "window": record["phase"],
                         "weight": float(record["weight"]),
+                        "synthetic_margin_samples": record["synthetic_margin_samples"],
                     }
                 )
 
@@ -1339,6 +1419,7 @@ class InversionEngine:
             ),
             "source_depth_km": float(req.event.depth_km),
             "windowing_mode": self._windowing_mode(req),
+            "synthetic_lag_support": "extended_green_functions",
             "station_count": len(used_stations),
             "waveform_count": len(used_windows),
             "sample_count": len(data_vector),
@@ -1435,24 +1516,27 @@ class InversionEngine:
         max_lag = min(
             min(
                 int(round(max_shift_s / record["delta_s"])),
-                len(record["observed"]) - 4,
+                record.get("margin_samples", len(record["observed"]) - 4),
             )
             for record in records
             if record["delta_s"] > 0.0
         )
-        envelope_pairs = [
-            (
-                np.abs(hilbert(record["design"] @ initial_mt)),
-                np.abs(hilbert(record["observed"])),
-            )
-            for record in records
-        ]
+        envelope_pairs = []
+        for record in records:
+            synthetic = record["design"] @ initial_mt
+            margin = record.get("margin_samples")
+            if margin is None:
+                synthetic = np.abs(hilbert(synthetic))
+            envelope_pairs.append((synthetic, np.abs(hilbert(record["observed"])), margin))
         best_lag = 0
         best_score = -np.inf
         for lag in range(-max_lag, max_lag + 1):
             scores: list[float] = []
-            for syn_env, obs_env in envelope_pairs:
-                syn_env = self._shift_fixed_support(syn_env, lag, np)
+            for syn_env, obs_env, margin in envelope_pairs:
+                syn_env = (
+                    self._shift_fixed_support(syn_env, lag, np) if margin is None else
+                    np.abs(hilbert(sample_lagged_window(syn_env, len(obs_env), margin, lag)))
+                )
                 syn_env = syn_env - float(np.mean(syn_env))
                 obs_env = obs_env - float(np.mean(obs_env))
                 denominator = float(np.linalg.norm(syn_env) * np.linalg.norm(obs_env))
@@ -1778,51 +1862,33 @@ class InversionEngine:
             station_records: list[dict[str, Any]] = []
             for phase, tr in phase_traces:
                 band = self._band_for_window(req, phase)
-                design = self._forward_design_matrix(
-                    forward_solver,
-                    greens,
-                    phase,
-                    tr,
-                    origin,
-                    azimuth_deg,
-                    band,
-                    kind,
-                    self._regional_processing_style(req),
-                )
-                if design is None:
-                    station_errors.append(f"{station} {phase}: invalid Green's-function window")
+                margin_s = 0.0
+                if phase in self._ALIGNMENT_WINDOWS:
+                    if alignment_mode == "seeded_station_waveform_xcorr":
+                        margin_s = seed_max_shift_s + residual_max_shift_s
+                    elif alignment_mode != "none":
+                        margin_s = effective_max_shift_s
+                elif phase in {"Pz", "Pr"}:
+                    if p_alignment_mode == "shared_waveform_xcorr":
+                        margin_s = p_max_shift_s
+                    elif p_alignment_mode == "phase_pick_anchored":
+                        margin_s = self._p_pick_margin(meta, phase, p_max_shift_s)
+                margin = self._fit_margin_samples(margin_s, fit_sample_rate_hz)
+                if phase in self._ALIGNMENT_WINDOWS and alignment_mode == "seeded_station_waveform_xcorr":
+                    margin = max(margin, round(seed_max_shift_s * fit_sample_rate_hz)
+                                 + round(residual_max_shift_s * fit_sample_rate_hz))
+                try:
+                    design, observed, delta_s = self._prepare_extended_fit_window(
+                        forward_solver, greens, req, phase, tr, origin, azimuth_deg,
+                        band, kind, fit_sample_rate_hz, margin, np,
+                    )
+                except ForwardModelError as exc:
+                    station_errors.append(f"{station} {phase}: {exc}")
                     continue
-                observed = self._trace_array(tr, np)
-                # Keep one contiguous time grid. Removing zero-valued synthetic
-                # rows would compress time and invalidate lag calculations.
-                valid = (
-                    np.isfinite(observed)
-                    & np.all(np.isfinite(design), axis=1)
-                )
-                if not valid.all():
-                    station_errors.append(f"{station} {phase}: non-finite or gapped samples")
-                    continue
-                if len(observed) < 4:
-                    continue
-                design, observed, delta_s = self._resample_grid_fit_data(
-                    design,
-                    observed,
-                    float(tr.stats.delta),
-                    fit_sample_rate_hz,
-                    np,
-                )
-                if len(observed) < 4:
-                    continue
-
-                station_records.append(
-                    {
-                        "phase": phase,
-                        "design": design,
-                        "observed": observed,
-                        "delta_s": delta_s,
-                        "band_hz": band,
-                    }
-                )
+                station_records.append({
+                    "phase": phase, "design": design, "observed": observed, "delta_s": delta_s,
+                    "margin_samples": margin, "synthetic_margin_samples": margin, "band_hz": band,
+                })
 
             if not station_records:
                 continue
@@ -1843,8 +1909,11 @@ class InversionEngine:
             )
             if spectral_weight > 0.0:
                 for record in station_records:
+                    spectral_design = sample_lagged_window(
+                        record["design"], len(record["observed"]), record["margin_samples"], 0,
+                    )
                     spectrum = self._prepare_amplitude_spectrum_record(
-                        record["design"],
+                        spectral_design,
                         record["observed"],
                         record["delta_s"],
                         record["band_hz"],
@@ -1872,6 +1941,7 @@ class InversionEngine:
                         effective_max_shift_s,
                         hilbert,
                         np,
+                        margin_samples=reference_record["margin_samples"],
                     )
                 fixed_alignment_details.extend(
                     {
@@ -1906,6 +1976,7 @@ class InversionEngine:
                         seed_max_shift_s,
                         hilbert,
                         np,
+                        margin_samples=reference_record["margin_samples"],
                     )
                 for record in station_records:
                     phase = record["phase"]
@@ -1919,6 +1990,7 @@ class InversionEngine:
                         residual_max_shift_s,
                         np,
                         lag_offset_samples=seed_lag,
+                        margin_samples=record["margin_samples"],
                     )
                     if terms is None:
                         station_errors.append(f"{station} {phase}: could not prepare seeded residual shifts")
@@ -1954,6 +2026,7 @@ class InversionEngine:
                         record["delta_s"],
                         p_max_shift_s,
                         np,
+                        margin_samples=record["margin_samples"],
                     )
                     if terms is None:
                         station_errors.append(
@@ -1996,6 +2069,7 @@ class InversionEngine:
                             "station": station,
                             "window": phase,
                             "weight": float(record["weight"]),
+                            "synthetic_margin_samples": record["synthetic_margin_samples"],
                         }
                     )
                     continue
@@ -2007,6 +2081,7 @@ class InversionEngine:
                         delta_s,
                         effective_max_shift_s,
                         np,
+                        margin_samples=record["margin_samples"],
                     )
                     if terms is None:
                         station_errors.append(f"{station} {phase}: could not prepare time-shift terms")
@@ -2020,9 +2095,10 @@ class InversionEngine:
                         }
                     )
                 else:
-                    if alignment_mode == "isotropic_envelope" and phase in self._ALIGNMENT_WINDOWS:
-                        lag = int(round(station_shift_s / delta_s))
-                        design = self._shift_fixed_support(design, lag, np)
+                    lag = station_shift_s / delta_s if (
+                        alignment_mode == "isotropic_envelope" and phase in self._ALIGNMENT_WINDOWS
+                    ) else 0.0
+                    design = sample_lagged_window(design, len(observed), record["margin_samples"], lag)
                     if len(observed) < 4:
                         continue
                     normal_matrix += design.T @ design
@@ -2035,6 +2111,7 @@ class InversionEngine:
                         "station": station,
                         "window": phase,
                         "weight": float(record["weight"]),
+                        "synthetic_margin_samples": record["synthetic_margin_samples"],
                     }
                 )
 
@@ -2364,6 +2441,7 @@ class InversionEngine:
             "synthetic_kind": kind,
             "source_depth_km": float(req.event.depth_km),
             "windowing_mode": self._windowing_mode(req),
+            "synthetic_lag_support": "extended_green_functions",
             "grid": {
                 "strike_step_deg": strike_step,
                 "dip_step_deg": dip_step,
@@ -2508,6 +2586,8 @@ class InversionEngine:
         azimuth_deg: float,
         band_hz,
         processing_style: str = "pyfocal",
+        *,
+        require_coverage: bool = False,
     ):
         """Return six Minson-Dreger MT columns sampled on an observed window."""
         try:
@@ -2529,6 +2609,8 @@ class InversionEngine:
             gf = selected[0].copy()
             gf_time = float(gf.stats.starttime - origin) + gf.times()
             obs_time = float(observed.stats.starttime - origin) + observed.times()
+            if require_coverage:
+                require_green_function_coverage(gf_time, obs_time)
             if processing_style == "slu_cps" and phase.startswith("Regional_"):
                 processed = observed.copy()
                 processed.data = np.asarray(
@@ -2536,8 +2618,8 @@ class InversionEngine:
                         obs_time,
                         gf_time,
                         self._trace_array(gf, np),
-                        left=0.0,
-                        right=0.0,
+                        left=float(gf.data[0]) if require_coverage else 0.0,
+                        right=float(gf.data[-1]) if require_coverage else 0.0,
                     ),
                     dtype=np.float64,
                 )
@@ -2562,8 +2644,8 @@ class InversionEngine:
                     obs_time,
                     gf_time,
                     self._trace_array(gf, np),
-                    left=0.0,
-                    right=0.0,
+                    left=float(gf.data[0]) if require_coverage else 0.0,
+                    right=float(gf.data[-1]) if require_coverage else 0.0,
                 )
 
         # Instaseis reciprocal Green's functions use the receiver-to-source
@@ -2727,12 +2809,15 @@ class InversionEngine:
 
             delta_s = float(record["delta_s"])
             shifted_record = dict(record)
-            shifted_record["design"] = self._shift_fixed_support_seconds(
-                record["design"],
-                shift_s,
-                delta_s,
-                np,
-            )
+            if "margin_samples" in record:
+                shifted_record["design"] = sample_lagged_window(
+                    record["design"], len(record["observed"]), record["margin_samples"], shift_s / delta_s,
+                )
+                shifted_record["margin_samples"] = 0
+            else:
+                shifted_record["design"] = self._shift_fixed_support_seconds(
+                    record["design"], shift_s, delta_s, np,
+                )
             anchored.append(shifted_record)
             details.append(
                 {
@@ -2921,7 +3006,10 @@ class InversionEngine:
         """Return a unit isotropic MT in the Minson/Instaseis component order."""
         return np.asarray((1.0, 1.0, 1.0, 0.0, 0.0, 0.0), dtype=float)
 
-    def _select_envelope_shift(self, synthetic, observed, delta_s: float, max_shift_s: float, hilbert, np):
+    def _select_envelope_shift(
+        self, synthetic, observed, delta_s: float, max_shift_s: float, hilbert, np,
+        *, margin_samples: int | None = None,
+    ):
         """Align a synthetic/observed envelope without using source polarity.
 
         The result is a signed, non-wrapping lag.  Correlation is calculated
@@ -2930,15 +3018,19 @@ class InversionEngine:
         """
         if delta_s <= 0.0 or len(synthetic) < 4 or len(observed) < 4:
             return 0.0, None
+        if margin_samples is not None:
+            record = {
+                "design": synthetic[:, None], "observed": observed,
+                "delta_s": delta_s, "margin_samples": margin_samples,
+            }
+            return self._select_station_envelope_shift(np.ones(1), [record], max_shift_s, hilbert, np)
         return self._select_envelope_shift_from_envelopes(
-            np.abs(hilbert(synthetic)),
-            np.abs(hilbert(observed)),
-            delta_s,
-            max_shift_s,
-            np,
+            np.abs(hilbert(synthetic)), np.abs(hilbert(observed)), delta_s, max_shift_s, np,
         )
 
-    def _select_envelope_shift_from_envelopes(self, synthetic_envelope, observed_envelope, delta_s: float, max_shift_s: float, np):
+    def _select_envelope_shift_from_envelopes(
+        self, synthetic_envelope, observed_envelope, delta_s: float, max_shift_s: float, np,
+    ):
         """Align precomputed non-negative envelope proxies on fixed support."""
         sample_count = min(len(synthetic_envelope), len(observed_envelope))
         synthetic = synthetic_envelope[:sample_count]
@@ -3007,17 +3099,24 @@ class InversionEngine:
         np,
         *,
         lag_offset_samples: int = 0,
+        margin_samples: int | None = None,
     ):
         """Precompute fixed-support normal-equation terms for every allowed lag."""
         if delta_s <= 0.0 or len(observed) < 4:
             return None
-        npts = min(len(observed), len(design))
-        design = np.asarray(design[:npts], dtype=float)
+        if margin_samples is None:
+            npts = min(len(observed), len(design))
+            design = np.asarray(design[:npts], dtype=float)
+            available_lag = npts - 4
+        else:
+            npts = len(observed)
+            design = np.asarray(design, dtype=float)
+            available_lag = margin_samples
         observed = np.asarray(observed[:npts], dtype=float)
-        max_shift_samples = min(int(round(max_shift_s / delta_s)), npts - 4)
+        max_shift_samples = min(int(round(max_shift_s / delta_s)), available_lag)
         lags = np.arange(-max_shift_samples, max_shift_samples + 1, dtype=int)
         total_lags = lags + int(lag_offset_samples)
-        valid_lags = np.abs(total_lags) <= npts - 4
+        valid_lags = np.abs(total_lags) <= available_lag
         lags = lags[valid_lags]
         total_lags = total_lags[valid_lags]
         if len(lags) == 0:
@@ -3030,11 +3129,17 @@ class InversionEngine:
         support_start = np.empty(len(lags), dtype=int)
         support_stop = np.empty(len(lags), dtype=int)
         for index, total_lag in enumerate(total_lags):
-            shifted_design = self._shift_fixed_support(design, int(total_lag), np)
+            if margin_samples is None:
+                shifted_design = self._shift_fixed_support(design, int(total_lag), np)
+                support_start[index] = max(0, -int(total_lag))
+                support_stop[index] = min(npts, npts - int(total_lag))
+            else:
+                start = margin_samples - int(total_lag)
+                support_start[index] = start
+                support_stop[index] = start + npts
+                shifted_design = design[start:start + npts]
             normals[index] = shifted_design.T @ shifted_design
             projections[index] = shifted_design.T @ observed
-            support_start[index] = max(0, -int(total_lag))
-            support_stop[index] = min(npts, npts - int(total_lag))
         return {
             "lag_samples": lags,
             "total_lag_samples": total_lags,

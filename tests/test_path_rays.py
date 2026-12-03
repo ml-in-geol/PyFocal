@@ -23,6 +23,26 @@ def test_head_wave_is_downgoing_at_source(lower_vp):
     assert result['takeoff_angle_deg'] == pytest.approx(np.degrees(np.arcsin(6./lower_vp)), abs=.01)
 
 
+def test_new_cc_threshold_includes_exact_half(monkeypatch):
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
+    from run_illinois_crust1_joint import passing_keys, DEPTHS
+    assert passing_keys([dict(station='A', window='Z', correlation=.5), dict(station='B', window='R', correlation=.4999)]) == {('A', 'Z')}
+    assert DEPTHS == tuple(range(2, 31, 2))
+
+
+def test_greens_cache_normalizes_integer_and_float_depths(monkeypatch):
+    import json
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
+    from run_illinois_crust1_joint import CachedPyFK
+    solver = CachedPyFK.__new__(CachedPyFK)
+    for name, value in dict(dt=.25, npt=2048, dk=.3, taper=.3, smth=1., pmin=0., pmax=1.,
+                            kmax=15., samples_before=100, suppression_sigma=2., flattening=True, cuda=False).items():
+        setattr(solver, name, value)
+    assert json.dumps(solver._cache_definition([1], 2), sort_keys=True) == json.dumps(solver._cache_definition([1.], 2.), sort_keys=True)
+
+
 @pytest.mark.parametrize('depth', [2., 4., 6., 8.])
 def test_eus_like_shallow_interfaces_have_finite_critical_rays(depth):
     pytest.importorskip('pyfk')

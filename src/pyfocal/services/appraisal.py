@@ -10,7 +10,9 @@ from typing import Any, Callable
 from pyfocal.models import InversionRequest, SeismicEvent
 from pyfocal.utils import normalize_waveform_unit, waveform_unit_to_kind
 
+from .forward import ForwardModelError
 from .inversion import InversionEngine
+from .waveform_support import sample_lagged_window
 
 
 APPRAISAL_SHIFT_FILENAME = "waveform_appraisal_shifts.json"
@@ -32,6 +34,16 @@ class WaveformFitRecord:
     initial_shift_s: float
     delta_s: float
     weight: float = 1.0
+    extended_synthetic: Any | None = None
+    synthetic_margin_samples: int = 0
+    window_start_rel_s: float | None = None
+    band_hz: tuple[float, float] | None = None
+
+    def limit_shift(self, shift_s: float) -> float:
+        if self.extended_synthetic is None:
+            return shift_s
+        margin_s = self.synthetic_margin_samples * self.delta_s
+        return min(margin_s, max(-margin_s, shift_s))
 
 
 @dataclass
@@ -51,6 +63,9 @@ class WaveformFitDataset:
         repr=False,
         compare=False,
     )
+    solution: dict[str, Any] = field(default_factory=dict)
+    station_locations: dict[str, tuple[float, float]] = field(default_factory=dict)
+    used_windows: set[tuple[str, str]] = field(default_factory=set)
 
     @property
     def phases(self) -> list[str]:
@@ -179,10 +194,23 @@ class WaveformAppraiser:
             window_weights[
                 (str(item.get("station")), str(item.get("window")))
             ] = 1.0 if weight is None else weight
-        initial_shifts = self._initial_shifts(
-            solution_type,
-            result_details,
-        )
+        initial_shifts = self._initial_shifts(solution_type, result_details)
+        extended_support = result_details.get("synthetic_lag_support") == "extended_green_functions"
+        fit_rate_hz = None
+        margins: dict[tuple[str, str], int] = {}
+        if extended_support:
+            alignment_key = (
+                "surface_envelope_alignment" if solution_type == "direct_least_squares"
+                else "surface_time_alignment"
+            )
+            alignment = result_details.get(alignment_key)
+            if isinstance(alignment, dict):
+                fit_rate_hz = self._finite_float(alignment.get("fit_sample_rate_hz"))
+            fit_rate_hz = fit_rate_hz or self.engine._grid_fit_sample_rate_hz(request)
+            margins = {
+                (str(item["station"]), str(item["window"])): int(item.get("synthetic_margin_samples", 0))
+                for item in used_window_items
+            }
         records: list[WaveformFitRecord] = []
         skipped: list[str] = []
         station_entries = [
@@ -241,36 +269,40 @@ class WaveformAppraiser:
                 except Exception as exc:
                     skipped.append(f"{station} {phase}: read failed ({exc})")
                     continue
-                design = self.engine._forward_design_matrix(
-                    solver,
-                    greens,
-                    phase,
-                    trace,
-                    origin,
-                    azimuth_deg,
-                    self.engine._band_for_window(request, phase),
-                    kind,
-                    self.engine._regional_processing_style(request),
-                )
-                if design is None:
-                    skipped.append(
-                        f"{station} {phase}: invalid Green's-function window"
+                band = self.engine._band_for_window(request, phase)
+                margin = margins.get((station, phase), 0)
+                extended_synthetic = None
+                if extended_support:
+                    try:
+                        design, observed, delta = self.engine._prepare_extended_fit_window(
+                            solver, greens, request, phase, trace, origin, azimuth_deg,
+                            band, kind, fit_rate_hz, margin, np,
+                        )
+                    except ForwardModelError as exc:
+                        skipped.append(f"{station} {phase}: {exc}")
+                        continue
+                    time_s = np.arange(len(observed), dtype=float) * delta
+                    extended_synthetic = design @ moment
+                    synthetic = sample_lagged_window(extended_synthetic, len(observed), margin, 0)
+                else:
+                    design = self.engine._forward_design_matrix(
+                        solver, greens, phase, trace, origin, azimuth_deg, band, kind,
+                        self.engine._regional_processing_style(request),
                     )
-                    continue
-                observed = self.engine._trace_array(trace, np)
-                synthetic = np.asarray(design @ moment, dtype=float)
-                time_s = np.asarray(trace.times(), dtype=float)
-                sample_count = min(
-                    len(time_s),
-                    len(observed),
-                    len(synthetic),
-                )
-                if sample_count < 4:
-                    skipped.append(f"{station} {phase}: fewer than four samples")
-                    continue
-                time_s = time_s[:sample_count]
-                observed = np.asarray(observed[:sample_count], dtype=float)
-                synthetic = synthetic[:sample_count]
+                    if design is None:
+                        skipped.append(f"{station} {phase}: invalid Green's-function window")
+                        continue
+                    delta = float(trace.stats.delta)
+                    observed = self.engine._trace_array(trace, np)
+                    synthetic = np.asarray(design @ moment, dtype=float)
+                    time_s = np.asarray(trace.times(), dtype=float)
+                    sample_count = min(len(time_s), len(observed), len(synthetic))
+                    if sample_count < 4:
+                        skipped.append(f"{station} {phase}: fewer than four samples")
+                        continue
+                    time_s = time_s[:sample_count]
+                    observed = np.asarray(observed[:sample_count], dtype=float)
+                    synthetic = synthetic[:sample_count]
                 if not np.isfinite(observed).all():
                     skipped.append(
                         f"{station} {phase}: observed samples are non-finite"
@@ -293,10 +325,12 @@ class WaveformAppraiser:
                         initial_shift_s=float(
                             initial_shifts.get((station, phase), 0.0)
                         ),
-                        delta_s=float(trace.stats.delta),
-                        weight=float(
-                            window_weights.get((station, phase), 1.0)
-                        ),
+                        delta_s=delta,
+                        weight=float(window_weights.get((station, phase), 1.0)),
+                        extended_synthetic=extended_synthetic,
+                        synthetic_margin_samples=margin,
+                        window_start_rel_s=float(trace.stats.starttime - origin),
+                        band_hz=band,
                     )
                 )
 
@@ -321,7 +355,54 @@ class WaveformAppraiser:
             skipped=skipped,
             request=request,
             forward_solver_instance=solver,
+            solution=solution,
+            station_locations=self._station_locations(event_root, window_index),
+            used_windows=used_windows or {(record.station, record.phase) for record in records},
         )
+
+    def _station_locations(
+        self, event_root: Path, window_index: dict[str, Any],
+    ) -> dict[str, tuple[float, float]]:
+        from obspy import read, read_inventory
+
+        locations: dict[str, tuple[float, float]] = {}
+        for station, entry in window_index.items():
+            meta = entry.get("meta") if isinstance(entry, dict) else None
+            if isinstance(meta, dict):
+                lat = self._finite_float(meta.get("station_latitude_deg"))
+                lon = self._finite_float(meta.get("station_longitude_deg"))
+                if lat is not None and lon is not None and abs(lat) <= 90 and abs(lon) <= 180:
+                    locations[station] = (lat, lon)
+
+        processed = event_root / "waveforms" / "processed"
+        for path in processed.glob("*.sac"):
+            try:
+                trace = read(str(path), headonly=True)[0]
+            except Exception:
+                continue
+            station = self.engine._station_key(trace)
+            if station in locations:
+                continue
+            lat, lon = self.engine._station_coordinates(trace)
+            if lat is not None and lon is not None and abs(lat) <= 90 and abs(lon) <= 180:
+                locations[station] = (lat, lon)
+
+        inventory_path = event_root / "waveforms" / "raw" / "stations.xml"
+        if inventory_path.is_file():
+            try:
+                inventory = read_inventory(str(inventory_path))
+            except Exception:
+                return locations
+            for network in inventory:
+                for station in network:
+                    lat, lon = station.latitude, station.longitude
+                    if lat is None or lon is None or not (abs(lat) <= 90 and abs(lon) <= 180):
+                        continue
+                    location_codes = {channel.location_code or "--" for channel in station}
+                    for loc in location_codes or {"--"}:
+                        key = f"{network.code}.{station.code}.{loc}"
+                        locations.setdefault(key, (float(lat), float(lon)))
+        return locations
 
     def _read_json(self, path: Path, label: str) -> dict[str, Any]:
         try:
@@ -481,9 +562,14 @@ def shift_synthetic_fixed_support(
     record: WaveformFitRecord,
     total_shift_s: float,
 ):
-    """Sample a delayed synthetic on fixed observed support without wrapping."""
+    """Sample a delayed synthetic on the unchanged observation grid."""
     import numpy as np
 
+    if record.extended_synthetic is not None:
+        return sample_lagged_window(
+            record.extended_synthetic, len(record.observed), record.synthetic_margin_samples,
+            float(total_shift_s) / record.delta_s,
+        )
     return np.interp(
         record.time_s - float(total_shift_s),
         record.time_s,

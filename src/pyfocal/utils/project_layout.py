@@ -33,6 +33,7 @@ def read_event_metadata(event_root: Path) -> SeismicEvent | None:
         return None
     try:
         payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+        criteria = payload.get("catalog_search")
         return SeismicEvent(
             event_id=str(payload["event_id"]),
             origin_time=datetime.fromisoformat(str(payload["origin_time"])),
@@ -41,6 +42,7 @@ def read_event_metadata(event_root: Path) -> SeismicEvent | None:
             depth_km=float(payload["depth_km"]),
             magnitude=float(payload["magnitude"]),
             place=str(payload.get("place", "Unknown")),
+            catalog_search=criteria if isinstance(criteria, dict) else None,
         )
     except Exception:
         return None

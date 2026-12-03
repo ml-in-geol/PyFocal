@@ -6,7 +6,7 @@ PyFocal is a Python-based framework for focal mechanism inversion with a guided 
 2. **Data Download**: Select waveform providers/channels and download data into a structured project directory.
 3. **Select Data**: Inspect station-by-station Z/R/T waveforms and filtered record sections.
 4. **Inversion**: Configure phase windows, processing, forward models, and the inversion method.
-5. **Inversion Results**: Review saved solutions and windowed data by station.
+5. **Inversion Results**: Inspect focal mechanisms, waveform overlays, and fit metrics by station.
 
 The log viewer is a sixth utility tab. A persistent **Current Event** bar above the
 tabs is the single event-directory selector used throughout the workflow. Selecting
@@ -15,8 +15,32 @@ confirms that directory, while **Browse Existing Event** opens a previous run.
 
 ## Install and run
 
-Use a Python installation with pip and Tk support. Python 3.12 is a tested
-choice for class. Run these commands in a terminal.
+### Conda environment for all built-in analyses
+
+On macOS and Linux, [`environment.yml`](environment.yml) creates a Python 3.12
+environment named `pyfocal`. It includes the GUI, both forward solvers
+(Instaseis and the bundled CPU build of PyFK), and HDF5 support for EUS-DGR-2022
+path models.
+PyFK builds from source and needs a C compiler. Use the Xcode Command Line Tools
+(`xcode-select --install`) on macOS or a system C compiler such as GCC on Linux.
+
+Run these commands from the PyFocal checkout.
+
+```bash
+conda env create -f environment.yml
+conda activate pyfocal
+pyfocal
+```
+
+Provide the [Instaseis database and CRUST1.0 grids](#forward-solvers) or the
+[EUS-DGR-2022 model](#eus-dgr-2022-path-models) as needed for the analysis you
+select. The independent MTUQ and [SKHASH](#polarity-validation) comparisons and
+EQNet PhaseNet+ picking scripts use their own setups.
+
+### Install with pip
+
+On Windows or when using pip, use a Python installation with Tk support.
+Python 3.12 is a tested choice for class. Run these commands in a terminal.
 
 ```bash
 git clone https://github.com/ml-in-geol/PyFocal.git
@@ -114,8 +138,8 @@ six-component moment-tensor solve. For the latter, PyFocal lazily computes the
 additional explosive-source Green's functions needed to resolve the isotropic
 term; ordinary grid searches do not pay that extra cost.
 
-To use the PyFK solver, install the bundled CPU compatibility build into the
-same Python environment. The Cython extensions require a C99-compatible compiler.
+For pip installs, add the bundled CPU compatibility build to the same Python
+environment. The Cython extensions require a C99-compatible compiler.
 Upstream supports this backend on macOS and Linux.
 From the checkout run
 
@@ -125,7 +149,7 @@ python -m pip install ./vendor/pyfk
 
 The local package reports version `0.3.1+pyfocal`. Its provenance and compatibility changes are documented in `vendor/pyfk/PYFOCAL_COMPAT.md`. See the [upstream PyFK repository](https://github.com/ziyixi/pyfk) for the original project.
 
-For Rayleigh Z and Love T, the default `waveform_xcorr` option independently aligns each station/component to every candidate mechanism before its misfit is calculated. It evaluates exact signed normalized correlation at every allowed lag on fixed observed support. Positive shifts delay a zero-padded synthetic; observations are never shifted, samples never wrap, and every lag uses the same observed energy and sample count. The default maximum surface-wave shift is `20 s`. The solver resamples already filtered waveforms to the same safe fitting rate for every record (default `1 Hz`, increased for shorter-period bands, including optional P windows), and stores the preferred per-trace shifts and correlations in `results.json`.
+For Rayleigh Z and Love T, the default `waveform_xcorr` option independently aligns each station/component to every candidate mechanism before its misfit is calculated. It evaluates exact signed normalized correlation at every allowed lag on fixed observed support. The solver retains Green's-function samples on both sides of the observed window through the allowed lag range. It delays the synthetic for a positive shift and then samples it on the original observation times. Every tested lag uses the same observations and sample count, with modeled values across the whole window. Windows whose Green's functions lack the required temporal coverage are skipped and listed in the inversion results. The default maximum surface-wave shift is `20 s`. The solver resamples already filtered waveforms to the same safe fitting rate for every record (default `1 Hz`, increased for shorter-period bands, including optional P windows), and stores the preferred per-trace shifts and correlations in `results.json`.
 
 ### Spectral Grid Objectives
 
@@ -158,6 +182,14 @@ Polarity mismatch is weighted by `abs(score) * phase_probability`, with half
 penalty for nodal predictions. Results retain actual waveform VR separately
 from `joint_misfit`/`objective_reduction`. This option requires waveform grid
 misfit; it is not silently combined with the spectral objective.
+
+`scripts/run_standard_love_polarity.py` reproduces the Standard IL Love-only
+test from its saved windows and staged EQNet polarity file. It defaults to
+nearby (<1 degree), high-phase-probability observations, saves a separate GUI
+project, explicitly scores the original mechanism and its P/T flip, and checks
+that plotted fixed-support VR equals inversion VR. The additional four-pick
+sensitivity file includes a lower-confidence, unreviewed distant pick and is
+not the preferred solution.
 
 PyFocal saves the results at:
 
@@ -212,26 +244,47 @@ Successful engine inversions automatically write:
 
 ## Interactive Waveform Appraisal
 
-Open **5) Inversion Results**, select **Interactive Waveform Fit**, and press
-**Build / Reload Fits**. PyFocal regenerates synthetics for the saved best
-solution using the saved forward-model configuration. The default
+Open **5) Inversion Results** to see the mechanism summary and **Waveform Fits**.
+PyFocal loads observed and synthetic overlays in the background from the saved
+solution and forward-model configuration. If a model or database has moved,
+the fit status shows the error. Use **Reload Fits** to retry. The default
 `station by station` view follows the SLU appraisal layout: distance-sorted
 station rows, side-by-side Z/R/T overlays, and station distance and azimuth at
 right. Blue observations and red synthetics share a per-component amplitude
 scale. Each panel reports the observed peak amplitude, total synthetic time
 shift, and waveform correlation. Use the station-page controls to keep rows
-legible, and use amplitude scale, trace stride, and explicit start/duration
-bounds to adjust the display.
+legible. Use **Windows** to switch among the groups present in the saved run.
+Amplitude scale, station stride, and explicit start/duration bounds adjust the
+display.
 
 The results header displays the preferred double-couple beachball and, after a
-direct solve, the complete six-component moment tensor beside it.
+direct solve, the full moment-tensor beachball beside it. Blue marks positive
+P-wave radiation on the lower hemisphere. Full-tensor shading includes the
+isotropic component.
 
-Set **View** to `single phase` for one conventional record section, or to
-`all record sections` to display every available saved window simultaneously.
-Regional inversions produce side-by-side Z, R, and T panels; phase-window
-inversions lay out the available P, S, Rayleigh, and Love record sections in a
-grid. These views reuse the built appraisal dataset and do not rerun the
-forward model.
+Choose **Open Record Sections** to open an independent interactive figure.
+Use its **Windows** selector to show one window type or all available types.
+The map shows the epicenter, the saved focal mechanism, and stations used for
+the displayed window types alongside other stations with available coordinates.
+Click a station marker to highlight its traces. The window includes its own
+zoom, pan, export, and **Save Shifts** controls. The **Fit Metrics** tab
+lists station distance, azimuth, time shift, CC, and reconstructed waveform VR.
+Click a column heading to sort or double-click a row to show its fit. **Windowed
+Data** shows the original observed windows.
+
+Use **Make Pretty PDF Report** in the results header to save an event map and
+record sections with vector graphics and embedded fonts for editing in
+Illustrator. Origin-time record sections show the surrounding observed
+waveforms where full processed traces are available. Outlined boxes mark the
+fitted intervals, and synthetic curves occupy those intervals. The report
+also includes station and source-property tables, saved
+inversion settings, and the effective window lengths, filters, shifts, and
+weights. The figures use the primary saved solution and its saved shifts. Runs saved
+with the earlier alignment scheme retain their original zero-filled fits.
+Rerun an inversion to apply extended synthetic support.
+An aligned full-MT solution, when present, gets its own source properties and
+window table. New runs retain catalog and waveform request criteria. Older
+runs identify any acquisition settings that were unavailable.
 
 In record-section views, black traces are observations and red traces are
 synthetics. In every view, use the Matplotlib toolbar to zoom or pan, then
@@ -242,10 +295,9 @@ Observed samples never move and synthetic samples never wrap.
 
 After fits are built, PyFocal automatically marks individual station-phase
 channels with correlation below the **CC threshold** (default `0.5`) as
-removed. The station-by-station view keeps these channels visible with a
-`REMOVED` annotation, while record sections omit them. Change the threshold
-and press **Remove on CC threshold** to recompute the selection; this can both
-remove and restore channels.
+excluded from the optional full-moment-tensor inversion. The plots keep these
+fits visible in gray. Change the threshold and press **Remove on CC threshold**
+to recompute the selection.
 
 Press **Perform Full Moment Tensor Inversion** to build a six-column design
 matrix using only the retained channels. The current best-solution and manual
@@ -265,6 +317,9 @@ used. **Save Shifts** writes them to:
 
 This does not modify `results.json` or rerun the inversion.
 
+In phase-window mode, the Rayleigh Z window starts at epicentral distance
+divided by **Rayleigh window reference (km/s)**. Its default is `4.5 km/s`.
+
 ## Regional Full-Waveform Mode
 
 Set **Window mode** to `regional_full_waveform` to use regional Z, R,
@@ -278,9 +333,9 @@ timing.
 
 Enable **Include Pz/Pr windows** to add vertical and radial P-wave windows to the regional data vector. Open a station from **3) Select Data** to review the TauP prediction, accept an STA/LTA suggestion, or click **Pick P On Z** and place a manual onset. Picks are stored under `<event_root>/picks/p_picks.json`; manual picks take precedence when placed, while stations without a reviewed pick fall back to TauP.
 
-The default `phase_pick_anchored` mode windows observed data around the preferred pick and computes one station correction as `observed pick - TauP prediction`. The same correction is applied to the synthetic PZ and PR Green's-function columns with zero padding; observed data are never shifted and samples never wrap. Corrections outside the default `30 s` limit are excluded and reported. The alternative `shared_waveform_xcorr` mode profiles one candidate-specific lag jointly over PZ and PR.
+The default `phase_pick_anchored` mode windows observed data around the preferred pick and computes one station correction as `observed pick - TauP prediction`. The same correction is applied to extended synthetic PZ and PR Green's-function columns before sampling them at the original observation times. Corrections outside the default `30 s` limit are excluded and reported. The alternative `shared_waveform_xcorr` mode profiles one candidate-specific lag jointly over PZ and PR.
 
-The default `pyfocal` processing copies each source trace, applies a 5% taper and zero-phase two-pole bandpass over the full available trace, and only then trims it. The opt-in `slu_cps` processing reproduces the SLU/CPS ordering for benchmark work: trim first, linear detrend, 10% taper, causal three-pole high-pass, then causal three-pole low-pass. The same processing is applied to observations and Green's functions.
+The default `pyfocal` processing copies each source trace, applies a 5% taper and zero-phase two-pole bandpass over the full available trace, and only then trims it. The opt-in `slu_cps` processing reproduces the SLU/CPS ordering for benchmark work: trim first, linear detrend, 10% taper, causal three-pole high-pass, then causal three-pole low-pass. The same processing is applied to the observed interval and to the synthetic interval, including its lag margins when alignment is enabled.
 
 The GUI exposes minimum/maximum inversion distance, minimum window coverage, optional minimum SNR, and noise-window duration. `station_balanced` weighting is the default: data and Green's functions receive the same station factor so every station contributes unit total data energy without changing amplitude-derived scalar moment. `component_balanced`, inverse-noise, `distance`, and unweighted objectives are also available. `distance` uses the CPS reference-distance rule, `D/DREF` below `DREF` and `DREF/D` above it, with a default `DREF` of 100 km. Weight factors and QC measurements are saved in `window_index.json`, `window_qc.json`, and `results.json`.
 
@@ -380,14 +435,14 @@ local waveform runs, and environments remain excluded from Git.
 ## EUS-DGR-2022 Path Models
 
 PyFK also supports `eus_dgr_2022_path_average` using the optional EarthScope
-EUS-DGR-2022 NetCDF model. Install `.[tomography]`, then run
-`python scripts/download_eus_dgr.py` to place a checksum-verified release in the
-user cache. In Inversion Setup, choose PyFK, the EUS model mode, and a deep
-continuation `.nd` file. The NetCDF path is discovered automatically or can be
-set explicitly. Existing fixed and CRUST1.0 modes are unchanged.
+EUS-DGR-2022 NetCDF model. If you installed PyFocal with pip, add the
+`.[tomography]` extra. Run `python scripts/download_eus_dgr.py` to place a
+checksum-verified release in the user cache. In Inversion Setup, choose PyFK,
+the EUS model mode, and a deep continuation `.nd` file. PyFocal can discover the
+NetCDF path automatically, or you can set it explicitly.
 
 See [model provenance and approximation details](models/tomography/eus_dgr_2022/README.md)
-for units, resolution, and attenuation assumptions.
+for units, resolution, attenuation assumptions, and the Illinois rerun protocol.
 
 The [Marine IGUANA OBS example](docs/marine_iguana_obs_workflow.md) downloads
 its inputs on demand and demonstrates the experimental noise-correction workflow.

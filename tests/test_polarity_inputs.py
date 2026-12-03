@@ -45,3 +45,14 @@ def test_vertical_only_downward_counts_are_reversed_and_renamed():
     result, metadata = canonical_polarity_stream(Stream([trace]), inventory, trace.stats.starttime, trace.id)
     np.testing.assert_array_equal(result[0].data, -trace.data)
     assert metadata['staging_mode'] == 'vertical_only'
+
+
+def test_transitive_colocation_conflicts_cannot_be_counted_as_separate_sites(monkeypatch):
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
+    from stage_illinois_path_polarities import deduplicate
+    rows = [dict(station='X.A.00', latitude=0., longitude=0., polarity_score=.99, phase_probability=.9, accepted=True),
+            dict(station='X.B.00', latitude=0., longitude=.0015, polarity_score=-.9, phase_probability=.9, accepted=True),
+            dict(station='X.C.00', latitude=0., longitude=.00075, polarity_score=.8, phase_probability=.9, accepted=True)]
+    assert deduplicate(rows) == []
+    assert all(not row['accepted'] for row in rows)

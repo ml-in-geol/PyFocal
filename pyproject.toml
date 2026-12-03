@@ -16,6 +16,8 @@ dependencies = [
   "scipy>=1.10",
   "matplotlib>=3.8",
   "cartopy>=0.23",
+  "reportlab>=4",
+  "pypdf>=5",
   "instaseis>=1.4; python_version >= '3.11'",
 ]
 

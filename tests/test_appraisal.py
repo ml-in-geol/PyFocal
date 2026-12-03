@@ -15,6 +15,7 @@ from pyfocal.services.appraisal import (
     WaveformFitRecord,
     load_appraisal_shifts,
     save_appraisal_shifts,
+    shift_synthetic_fixed_support,
     waveform_correlation,
     waveform_variance_reduction,
 )
@@ -307,3 +308,71 @@ class AppraisalTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_report_station_coordinates_include_processed_stations_outside_the_fit(tmp_path: Path) -> None:
+    from obspy.io.sac import SACTrace
+
+    processed = tmp_path / "waveforms" / "processed"
+    processed.mkdir(parents=True)
+    SACTrace(
+        data=np.ones(8, dtype=np.float32), knetwk="XX", kstnm="OTHER",
+        khole="00", stla=39.0, stlo=-91.0,
+    ).write(str(processed / "other.sac"))
+    index = {
+        "XX.USED.--": {"meta": {"station_latitude_deg": 38.0, "station_longitude_deg": -90.0}},
+        "XX.INVALID.--": {"meta": {"station_latitude_deg": 900.0, "station_longitude_deg": -90.0}},
+    }
+    assert WaveformAppraiser()._station_locations(tmp_path, index) == {
+        "XX.USED.--": (38.0, -90.0),
+        "XX.OTHER.00": (39.0, -91.0),
+    }
+
+
+def test_extended_fit_fractional_lags_use_actual_samples_on_both_edges() -> None:
+    import pytest
+
+    extended = np.square(np.arange(12.0) + 1)
+    central = extended[3:-3]
+    record = WaveformFitRecord(
+        station="XX.TEST.00", phase="Love_t", distance_deg=5.0, azimuth_deg=0.0,
+        time_s=np.arange(6.0), observed=central, synthetic=central,
+        initial_shift_s=0.0, delta_s=1.0,
+        extended_synthetic=extended, synthetic_margin_samples=3,
+    )
+    np.testing.assert_allclose(
+        shift_synthetic_fixed_support(record, +2.5), (extended[:6] + extended[1:7]) / 2,
+    )
+    np.testing.assert_allclose(
+        shift_synthetic_fixed_support(record, -2.5), (extended[5:11] + extended[6:12]) / 2,
+    )
+    with pytest.raises(ValueError, match="available synthetic samples"):
+        shift_synthetic_fixed_support(record, 4.0)
+    assert record.limit_shift(-4.0) == -3.0
+
+
+def test_extended_fit_rejects_a_green_function_that_ends_inside_the_lag_margin() -> None:
+    import pytest
+
+    from pyfocal.services.forward import ForwardModelError
+
+    engine = InversionEngine()
+    origin_dt = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    origin = UTCDateTime(origin_dt)
+    request = InversionRequest(
+        event=SeismicEvent("coverage", origin_dt, 0.0, 0.0, 10.0, 4.0, "test"),
+        event_root=Path("/tmp"),
+        method="grid_search",
+    )
+    solver = _FakeForwardSolver(origin, Path("fake"))
+    trace = Trace(data=np.ones(120))
+    trace.stats.starttime = origin + 250.0
+    trace.stats.delta = 1.0
+
+    # The original window ends at t=369 s inside the computed trace (t=379 s).
+    # A 20-second lag margin needs real samples through t=389 s.
+    with pytest.raises(ForwardModelError, match="required lag margins"):
+        engine._prepare_extended_fit_window(
+            solver, solver.get_greens_function(), request, "Rayleigh_z", trace, origin,
+            35.0, (1 / 60, 1 / 20), "displacement", 1.0, 20, np,
+        )

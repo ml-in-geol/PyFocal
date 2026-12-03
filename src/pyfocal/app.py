@@ -150,6 +150,8 @@ def main() -> None:
             app_state.set_project_file(None)
             app_state.set_event_root(root)
             self.project_var.set("No project loaded")
+            if self.notebook.select() == str(self.results_tab):
+                self.results_tab.load_saved_results()
 
         def _open_project(self, app_state: AppState) -> None:
             selected = filedialog.askopenfilename(

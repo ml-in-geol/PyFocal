@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import tkinter as tk
 from pathlib import Path
+from queue import Empty, Queue
+from threading import Event, Thread
 from tkinter import filedialog, messagebox, ttk
 
 from pyfocal.gui.map_common import GeoMapPanel
@@ -15,6 +17,8 @@ class DataDownloadTab(ttk.Frame):
         super().__init__(master)
         self.app_state = app_state
         self.downloader = downloader
+        self._closing = Event()
+        self._download_queue: Queue[str | Exception | tuple[Path, str]] | None = None
 
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=2)
@@ -29,6 +33,10 @@ class DataDownloadTab(ttk.Frame):
         self._build_form(top_row)
         self._build_map(top_row)
         self._build_status(self)
+
+    def destroy(self) -> None:
+        self._closing.set()
+        super().destroy()
 
     def _build_form(self, parent: ttk.Frame) -> None:
         frm = ttk.LabelFrame(parent, text="Waveform Download")
@@ -66,8 +74,10 @@ class DataDownloadTab(ttk.Frame):
 
         actions = ttk.Frame(frm)
         actions.grid(row=10, column=0, columnspan=3, sticky=tk.W, padx=6, pady=10)
-        ttk.Button(actions, text="Preview Stations", command=self._update_station_preview).pack(side=tk.LEFT, padx=4)
-        ttk.Button(actions, text="Download Data", command=self._download).pack(side=tk.LEFT, padx=4)
+        self.preview_button = ttk.Button(actions, text="Preview Stations", command=self._update_station_preview)
+        self.preview_button.pack(side=tk.LEFT, padx=4)
+        self.download_button = ttk.Button(actions, text="Download Data", command=self._download)
+        self.download_button.pack(side=tk.LEFT, padx=4)
 
     def _build_map(self, parent: ttk.Frame) -> None:
         frm = ttk.LabelFrame(parent, text="Data Availability Map")
@@ -81,11 +91,13 @@ class DataDownloadTab(ttk.Frame):
         frm.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 8))
 
         self.status_var = tk.StringVar(value="Select an event in Event Selection, then adjust channel filters.")
-        ttk.Label(frm, textvariable=self.status_var, wraplength=1000, justify=tk.LEFT).pack(
-            anchor=tk.W,
-            padx=6,
-            pady=8,
+        frm.columnconfigure(0, weight=1)
+        ttk.Label(frm, textvariable=self.status_var, wraplength=1000, justify=tk.LEFT).grid(
+            row=0, column=0, sticky=tk.W, padx=6, pady=8,
         )
+        self.progress_bar = ttk.Progressbar(frm, mode="indeterminate")
+        self.progress_bar.grid(row=1, column=0, sticky=tk.EW, padx=6, pady=(0, 8))
+        self.progress_bar.grid_remove()
 
     def _choose_output_root(self) -> None:
         selected = filedialog.askdirectory()
@@ -146,15 +158,66 @@ class DataDownloadTab(ttk.Frame):
         self.status_var.set(msg)
 
     def _download(self) -> None:
+        if self._download_queue is not None:
+            return
         req = self._build_request(silent=False)
         if req is None:
             return
 
+        updates: Queue[str | Exception | tuple[Path, str]] = Queue()
+        self._download_queue = updates
+        self.download_button.state(["disabled"])
+        self.preview_button.state(["disabled"])
+        self.status_var.set(f"Starting download from {req.provider}…")
+        self.progress_bar.grid()
+        self.progress_bar.start()
+
+        download = self.downloader.download
+        closing = self._closing
+
+        def report(message: str) -> None:
+            if closing.is_set():
+                raise InterruptedError("Download window closed.")
+            updates.put(message)
+
+        def worker() -> None:
+            try:
+                updates.put(download(req, on_progress=report))
+            except Exception as exc:
+                updates.put(exc)
+
+        # Finish any in-progress file replacement even if the window closes.
+        Thread(target=worker, daemon=False).start()
+        self.after(100, self._poll_download)
+
+    def _poll_download(self) -> None:
+        updates = self._download_queue
+        if updates is None:
+            return
+        latest = None
         try:
-            event_root, msg = self.downloader.download(req)
-        except Exception as exc:
-            messagebox.showerror("Download error", str(exc))
+            while True:
+                item = updates.get_nowait()
+                if not isinstance(item, str):
+                    break
+                latest = item
+        except Empty:
+            if latest is not None:
+                self.status_var.set(latest)
+            self.after(100, self._poll_download)
             return
 
-        self.app_state.set_event_root(event_root)
-        self.status_var.set(msg)
+        self._download_queue = None
+        self.progress_bar.stop()
+        self.progress_bar.grid_remove()
+        self.download_button.state(["!disabled"])
+        self.preview_button.state(["!disabled"])
+        if isinstance(item, Exception):
+            self.status_var.set(f"Download failed: {item}")
+            messagebox.showerror("Download error", str(item))
+            return
+
+        # The request already selected its event root. The user may have
+        # switched events while the data were downloading.
+        _, summary = item
+        self.status_var.set(summary)

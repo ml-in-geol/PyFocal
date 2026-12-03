@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -21,7 +22,14 @@ class WaveformDownloader:
         if self.logger is not None:
             self.logger.log(message)
 
-    def download(self, req: DownloadRequest) -> tuple[Path, str]:
+    def download(
+        self, req: DownloadRequest, *, on_progress: Callable[[str], None] | None = None
+    ) -> tuple[Path, str]:
+        """Fetch and process waveforms, reporting work on the calling thread."""
+        def report(message: str) -> None:
+            if on_progress is not None:
+                on_progress(message)
+
         output_root = self._output_root(req)
         event_root = ensure_event_layout(output_root, req.event)
         if not (event_root / "metadata" / "event.json").is_file():
@@ -42,6 +50,7 @@ class WaveformDownloader:
             )
 
         raw_dir = event_root / "waveforms" / "raw"
+        report(f"Connecting to {req.provider}…")
         client = Client(req.provider)
 
         mseed_path = raw_dir / "waveforms.mseed"
@@ -50,30 +59,28 @@ class WaveformDownloader:
             f"Download request provider={req.provider} net={req.network} sta={req.station} "
             f"loc={req.location} chan={req.channel} radius={req.min_epicentral_distance_deg}-{req.max_epicentral_distance_deg}"
         )
+        report(f"Querying {req.provider} for stations and instrument responses…")
         inv = self._get_station_inventory(client, req, UTCDateTime(start_dt), UTCDateTime(end_dt), level="response")
-        station_count = sum(1 for net in inv for _ in net)
-        self._log(f"Download station query returned {station_count} stations")
+        stations = [(net.code, sta.code) for net in inv for sta in net]
+        self._log(f"Download station query returned {len(stations)} stations")
 
         streams = []
-        for net in inv:
-            for sta in net:
-                try:
-                    st = client.get_waveforms(
-                        network=net.code,
-                        station=sta.code,
-                        location=req.location,
-                        channel=req.channel,
-                        starttime=UTCDateTime(start_dt),
-                        endtime=UTCDateTime(end_dt),
-                        attach_response=True,
-                    )
-                    if len(st) > 0:
-                        streams.append(st)
-                except Exception as exc:
-                    self._log(
-                        f"Waveform request failed for {net.code}.{sta.code}: {exc}"
-                    )
-                    continue
+        for index, (network, station) in enumerate(stations, start=1):
+            report(f"Requesting waveforms for {network}.{station} (station {index}/{len(stations)})…")
+            try:
+                st = client.get_waveforms(
+                    network=network,
+                    station=station,
+                    location=req.location,
+                    channel=req.channel,
+                    starttime=UTCDateTime(start_dt),
+                    endtime=UTCDateTime(end_dt),
+                    attach_response=True,
+                )
+                if len(st) > 0:
+                    streams.append(st)
+            except Exception as exc:
+                self._log(f"Waveform request failed for {network}.{station}: {exc}")
 
         # Do not replace a prior, usable download with an empty response. This
         # is common for temporary outages and makes retrying safe.
@@ -94,15 +101,18 @@ class WaveformDownloader:
         staged_raw.mkdir(parents=True)
         staged_processed.mkdir()
         try:
+            report("Writing raw waveforms (MiniSEED) and station metadata (StationXML)…")
             merged.write(str(staged_raw / mseed_path.name), format="MSEED")
             inv.write(str(staged_raw / inventory_path.name), format="STATIONXML")
-            processed_count = self._process_and_write_sac(merged, inv, req, staged_processed)
+            report("Checking waveform continuity before instrument response removal…")
+            processed_count = self._process_and_write_sac(merged, inv, req, staged_processed, on_progress=on_progress)
             if processed_count == 0:
                 return (
                     event_root,
                     "Downloaded traces could not be processed. Existing raw and processed "
                     f"data were left unchanged. Diagnostic files were retained at {staging_dir}.",
                 )
+            report("Moving the completed waveform files into the event directory…")
             archive_dir = self._promote_download(staging_dir, event_root / "waveforms")
         except Exception as exc:
             raise RuntimeError(
@@ -250,7 +260,10 @@ class WaveformDownloader:
                 pass
         return archive_dir if archived_old else None
 
-    def _process_and_write_sac(self, stream, inv, req: DownloadRequest, processed_dir: Path) -> int:
+    def _process_and_write_sac(
+        self, stream, inv, req: DownloadRequest, processed_dir: Path, *,
+        on_progress: Callable[[str], None] | None = None,
+    ) -> int:
         try:
             import numpy as np
             from obspy import Stream, UTCDateTime
@@ -282,7 +295,9 @@ class WaveformDownloader:
             self._log(f"Pre-response merge skipped: {exc}")
 
         corrected = Stream()
-        for tr in work:
+        for index, tr in enumerate(work, start=1):
+            if on_progress is not None:
+                on_progress(f"Checking and correcting {tr.id} (trace {index}/{len(work)})…")
             missing_samples = gap_samples.get(tr.id, 0)
             masked_samples = int(np.ma.count_masked(tr.data))
             if missing_samples or masked_samples:
@@ -321,7 +336,7 @@ class WaveformDownloader:
         if len(corrected) == 0:
             self._log("No usable traces remain after gap checks and response removal.")
             self._write_processing_metadata(
-                processed_dir, response_output,
+                processed_dir, response_output, req=req,
                 skipped_gapped_channels=list(skipped_gapped_channels.values()),
             )
             return 0
@@ -332,7 +347,9 @@ class WaveformDownloader:
             grouped.setdefault(key, Stream()).append(tr)
 
         final = Stream()
-        for (_net, _sta, _loc), grp in grouped.items():
+        for index, ((_net, _sta, _loc), grp) in enumerate(grouped.items(), start=1):
+            if on_progress is not None:
+                on_progress(f"Rotating components for {_net}.{_sta} (group {index}/{len(grouped)})…")
             try:
                 grp.rotate(method="->ZNE", inventory=inv)
             except Exception as exc:
@@ -356,7 +373,9 @@ class WaveformDownloader:
         origin_time = UTCDateTime(self._as_utc(req.event.origin_time))
         written = 0
         used_names: dict[str, int] = {}
-        for tr in final:
+        for index, tr in enumerate(final, start=1):
+            if on_progress is not None:
+                on_progress(f"Writing SAC for {tr.id} (trace {index}/{len(final)})…")
             try:
                 coords = self._get_trace_coordinates(inv, tr)
                 stla = float(coords["latitude"])
@@ -395,7 +414,7 @@ class WaveformDownloader:
                 self._log(f"SAC write failed for {tr.id}: {exc}")
 
         self._write_processing_metadata(
-            processed_dir, response_output,
+            processed_dir, response_output, req=req,
             skipped_gapped_channels=list(skipped_gapped_channels.values()),
         )
         return written
@@ -428,11 +447,27 @@ class WaveformDownloader:
         processed_dir: Path,
         response_output: str,
         *,
+        req: DownloadRequest,
         skipped_gapped_channels: list[dict[str, object]] | None = None,
     ) -> None:
         meta_path = processed_dir.parent / "processing.json"
+        origin = self._as_utc(req.event.origin_time)
         payload = {
+            "download_request": {
+                "provider": req.provider,
+                "network": req.network,
+                "station": req.station,
+                "location": req.location,
+                "channel": req.channel,
+                "min_epicentral_distance_deg": req.min_epicentral_distance_deg,
+                "max_epicentral_distance_deg": req.max_epicentral_distance_deg,
+                "before_origin_s": req.before_origin_s,
+                "after_origin_s": req.after_origin_s,
+                "start_time_utc": (origin - timedelta(seconds=req.before_origin_s)).isoformat(),
+                "end_time_utc": (origin + timedelta(seconds=req.after_origin_s)).isoformat(),
+            },
             "response_output": response_output,
+            "response_water_level_db": 60,
             "generated_utc": datetime.now(timezone.utc).isoformat(),
             "response_prefilter": {
                 "low_corners_hz": [0.001, 0.002],

@@ -28,6 +28,7 @@ class SeismicEvent:
     depth_km: float
     magnitude: float
     place: str
+    catalog_search: dict[str, object] | None = None
 
     @property
     def event_key(self) -> str:
