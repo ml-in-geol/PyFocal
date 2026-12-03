@@ -114,7 +114,7 @@ class InversionPersistenceTests(unittest.TestCase):
             inversion_dir = event_root / "inversion"
             self._prior_inversion(inversion_dir)
 
-            def staged_success(_request: InversionRequest, staging_dir: Path) -> InversionResult:
+            def staged_success(_request: InversionRequest, staging_dir: Path, *, progress=None) -> InversionResult:
                 (staging_dir / "windows").mkdir()
                 (staging_dir / "windows" / "current-window.sac").write_text(
                     "current window",

@@ -13,8 +13,8 @@ import numpy as np
 
 from pyfocal.gui.results_report import RecordSectionFigure, draw_focal_mechanism
 from pyfocal.gui.state import AppState
-from pyfocal.models import InversionRequest, SeismicEvent
-from pyfocal.services.inversion import DEFAULT_PHASE_RAYLEIGH_REFERENCE_VELOCITY
+from pyfocal.models import InversionRequest, InversionResult, SeismicEvent
+from pyfocal.services.inversion import DEFAULT_PHASE_RAYLEIGH_REFERENCE_VELOCITY, GridSearchProgress
 from pyfocal.services.path_models import PathModelError
 from pyfocal.services.tomography_models import discover_eus_dgr_model
 from pyfocal.services import (
@@ -119,7 +119,7 @@ class InversionSetupSubtab(ttk.Frame):
         self.inverter = inverter
         self._loaded_extra_options: dict[str, str] = {}
         self.on_inversion_complete: Callable[[], None] | None = None
-        self._inversion_queue: Queue[object] | None = None
+        self._inversion_queue: Queue[GridSearchProgress | InversionResult | Exception] | None = None
         self._build_form()
         self._form_defaults = [
             (variable, variable.get())
@@ -672,6 +672,14 @@ class InversionSetupSubtab(ttk.Frame):
             sticky=tk.W,
         )
 
+        self.grid_progress_frame = ttk.Frame(frm)
+        self.grid_progress_frame.grid(row=16, column=1, columnspan=2, sticky="ew", padx=6, pady=6)
+        self.grid_progress_label = ttk.Label(self.grid_progress_frame)
+        self.grid_progress_label.pack(anchor=tk.W)
+        self.grid_progress_bar = ttk.Progressbar(self.grid_progress_frame, length=240)
+        self.grid_progress_bar.pack(fill=tk.X)
+        self.grid_progress_frame.grid_remove()
+
         self.status_var = tk.StringVar(
             value=(
                 "Choose grid_search for a double couple or least_squares for a full moment tensor."
@@ -738,32 +746,68 @@ class InversionSetupSubtab(ttk.Frame):
                 messagebox.showerror("PyFK unavailable", str(exc))
                 return
 
-        self._inversion_queue = Queue()
+        queue: Queue[GridSearchProgress | InversionResult | Exception] = Queue()
+        self._inversion_queue = queue
+        grid_search = req.method == "grid_search"
+        if grid_search:
+            self._show_grid_progress(GridSearchProgress("Preparing data windows"))
         self.run_button.state(["disabled"])
         self.status_var.set("Running inversion in the background. Data windows will be regenerated once with the current settings.")
 
         def worker() -> None:
             try:
-                self._inversion_queue.put(self.inverter.run(req))
+                queue.put(self.inverter.run(req, progress=queue.put if grid_search else None))
             except Exception as exc:  # The main thread owns all Tk updates.
-                self._inversion_queue.put(exc)
+                queue.put(exc)
 
         workspace = (self.app_state.event_root, self.app_state.inversion_dir, self.app_state.project_file)
         Thread(target=worker, daemon=True).start()
         self.after(100, self._poll_inversion, workspace)
 
+    def _show_grid_progress(self, update: GridSearchProgress) -> None:
+        label = update.stage
+        bar = self.grid_progress_bar
+        if update.total is None:
+            if str(bar.cget("mode")) != "indeterminate":
+                bar.configure(mode="indeterminate", maximum=100, value=0)
+                bar.start(40)
+        else:
+            if str(bar.cget("mode")) == "indeterminate":
+                bar.stop()
+            bar.configure(mode="determinate", maximum=update.total, value=update.completed)
+            label += f" ({update.completed:,}/{update.total:,})"
+        self.grid_progress_label.configure(text=label)
+        self.grid_progress_frame.grid()
+
+    def _hide_grid_progress(self) -> None:
+        self.grid_progress_bar.stop()
+        self.grid_progress_bar.configure(mode="determinate", maximum=100, value=0)
+        self.grid_progress_frame.grid_remove()
+
     def _poll_inversion(self, workspace: tuple[Path | None, Path | None, Path | None]) -> None:
-        if self._inversion_queue is None:
+        queue = self._inversion_queue
+        if queue is None:
             return
-        try:
-            item = self._inversion_queue.get_nowait()
-        except Empty:
-            self.after(100, self._poll_inversion, workspace)
-            return
+        current_workspace = (self.app_state.event_root, self.app_state.inversion_dir, self.app_state.project_file)
+        latest_progress = None
+        while True:
+            try:
+                item = queue.get_nowait()
+            except Empty:
+                if workspace != current_workspace:
+                    self._hide_grid_progress()
+                elif latest_progress is not None:
+                    self._show_grid_progress(latest_progress)
+                self.after(100, self._poll_inversion, workspace)
+                return
+            if not isinstance(item, GridSearchProgress):
+                break
+            latest_progress = item
 
         self._inversion_queue = None
+        self._hide_grid_progress()
         self.run_button.state(["!disabled"])
-        if workspace != (self.app_state.event_root, self.app_state.inversion_dir, self.app_state.project_file):
+        if workspace != current_workspace:
             # The completed run belongs to the workspace that started it.
             return
         if isinstance(item, Exception):

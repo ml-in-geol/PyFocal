@@ -7,6 +7,7 @@ import sys
 import tempfile
 import types
 import unittest
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -16,7 +17,7 @@ from obspy import Stream, Trace, UTCDateTime
 
 from pyfocal.models import InversionRequest, SeismicEvent
 from pyfocal.services.forward import InstaseisForwardSolver
-from pyfocal.services.inversion import InversionEngine
+from pyfocal.services.inversion import GridSearchProgress, InversionEngine
 from pyfocal.services.picks import PPickStore
 
 
@@ -807,6 +808,25 @@ class GridSearchTests(unittest.TestCase):
                 spectrum_result = engine._run_instaseis_grid_search(
                     spectrum_request, inversion_dir
                 )
+                progress = []
+                depth_request = replace(
+                    spectrum_request,
+                    extra_options={
+                        **spectrum_request.extra_options,
+                        "grid_depth_min_km": "10",
+                        "grid_depth_max_km": "13",
+                        "grid_depth_step_km": "3",
+                    },
+                )
+                engine._run_instaseis_depth_grid_search(depth_request, inversion_dir, progress=progress.append)
+
+        for depth_label in ("Depth 1/2 (10 km)", "Depth 2/2 (13 km)"):
+            stage = f"{depth_label} · Evaluating mechanisms"
+            counts = [update.completed for update in progress if update.stage == stage]
+            self.assertEqual(counts[0], 0)
+            self.assertEqual(counts[-1], 1008)
+            self.assertEqual(counts, sorted(set(counts)))
+            self.assertIn(GridSearchProgress(f"{depth_label} · Comparing amplitude spectra", 3, 3), progress)
 
         best = result["best_solution"]
         self.assertEqual(result["waveform_count"], 3)

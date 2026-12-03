@@ -15,7 +15,7 @@ from pyfocal.gui.inversion_tab import InversionResultsSubtab, InversionSetupSubt
 from pyfocal.models import DownloadRequest, InversionRequest, InversionResult, SeismicEvent
 from pyfocal.services.appraisal import WaveformAppraiser
 from pyfocal.services.download import WaveformDownloader
-from pyfocal.services.inversion import GridSearchError, InversionEngine
+from pyfocal.services.inversion import GridSearchError, GridSearchProgress, InversionEngine
 from pyfocal.services.project import ProjectError, load_project, save_project
 from pyfocal.utils import ensure_event_layout, write_event_metadata
 from pyfocal.utils.waveform_units import convert_stream_units, convert_trace_units, read_waveform_unit_from_event_root
@@ -42,7 +42,7 @@ def test_promotion_rewrites_staging_window_paths(tmp_path: Path) -> None:
     engine = InversionEngine()
     inversion_dir = tmp_path / "inversion"
 
-    def run_staged(req: InversionRequest, staging_dir: Path) -> InversionResult:
+    def run_staged(req: InversionRequest, staging_dir: Path, *, progress=None) -> InversionResult:
         station_dir = staging_dir / "windows" / "XX.TEST.00"
         station_dir.mkdir(parents=True)
         path = station_dir / "Pz.sac"
@@ -219,6 +219,7 @@ def test_failed_gui_rerun_does_not_switch_to_diagnostic_directory(tmp_path: Path
         run_button=Mock(),
         app_state=state,
         status_var=Mock(),
+        _hide_grid_progress=Mock(),
         on_inversion_complete=Mock(),
     )
 
@@ -226,6 +227,7 @@ def test_failed_gui_rerun_does_not_switch_to_diagnostic_directory(tmp_path: Path
 
     state.set_inversion_dir.assert_not_called()
     state.set_project_file.assert_not_called()
+    setup._hide_grid_progress.assert_called_once()
     setup.on_inversion_complete.assert_called_once()
 
 
@@ -238,21 +240,47 @@ def test_delayed_inversion_completion_stays_with_original_project(tmp_path: Path
     setup = SimpleNamespace(
         app_state=state, build_request=lambda: _request(tmp_path), _inversion_queue=None,
         _poll_inversion=Mock(), run_button=Mock(), after=Mock(), status_var=Mock(),
+        _show_grid_progress=Mock(), _hide_grid_progress=Mock(),
         on_inversion_complete=Mock(),
     )
     with patch("pyfocal.gui.inversion_tab.Thread"):
         InversionSetupSubtab._run_inversion(setup)
     workspace = setup.after.call_args.args[2]
+    setup._show_grid_progress.reset_mock()
     setattr(state, changed, tmp_path / "new")
     # A poll before the result arrives must preserve the ORIGINAL workspace.
+    setup._inversion_queue.put(GridSearchProgress("Evaluating mechanisms", 12, 100))
     InversionSetupSubtab._poll_inversion(setup, workspace)
     assert setup.after.call_args.args[2] == workspace
+    setup._show_grid_progress.assert_not_called()
     setup._inversion_queue.put(InversionResult("ok", "finished", output_file=tmp_path / "old" / "results.json"))
     InversionSetupSubtab._poll_inversion(setup, workspace)
     state.set_inversion_dir.assert_not_called()
     state.set_project_file.assert_not_called()
     setup.on_inversion_complete.assert_not_called()
     setup.run_button.state.assert_called_with(["!disabled"])
+
+
+def test_grid_progress_updates_the_bar_without_consuming_the_run(tmp_path: Path) -> None:
+    workspace = (tmp_path, tmp_path / "inversion", None)
+    setup = SimpleNamespace(
+        app_state=SimpleNamespace(event_root=workspace[0], inversion_dir=workspace[1], project_file=None),
+        _inversion_queue=Queue(), _poll_inversion=Mock(), after=Mock(),
+        grid_progress_bar=Mock(), grid_progress_label=Mock(), grid_progress_frame=Mock(),
+    )
+    setup._show_grid_progress = InversionSetupSubtab._show_grid_progress.__get__(setup)
+    setup.grid_progress_bar.cget.return_value = "determinate"
+    stage = "Evaluating mechanisms"
+    setup._inversion_queue.put(GridSearchProgress(stage, 12, 100))
+    setup._inversion_queue.put(GridSearchProgress(stage, 30, 100))
+
+    InversionSetupSubtab._poll_inversion(setup, workspace)
+
+    setup.grid_progress_bar.configure.assert_called_once_with(mode="determinate", maximum=100, value=30)
+    setup.grid_progress_label.configure.assert_called_once_with(text=f"{stage} (30/100)")
+    setup.grid_progress_frame.grid.assert_called_once()
+    setup.after.assert_called_once_with(100, setup._poll_inversion, workspace)
+    assert setup._inversion_queue is not None
 
 
 @pytest.mark.parametrize("project_state", ["no_event", "no_windows", "empty_windows"])

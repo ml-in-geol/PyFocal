@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import math
 import shutil
-from dataclasses import asdict, replace
+from collections.abc import Iterator, Sequence
+from dataclasses import asdict, dataclass, replace
 from datetime import timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 from uuid import uuid4
 
 from pyfocal.models import InversionRequest, InversionResult
@@ -29,6 +30,32 @@ DEFAULT_PHASE_RAYLEIGH_REFERENCE_VELOCITY = 4.5
 
 class GridSearchError(RuntimeError):
     """Raised when an inversion cannot form a valid forward/data vector."""
+
+
+@dataclass(frozen=True)
+class GridSearchProgress:
+    stage: str
+    completed: int = 0
+    total: int | None = None
+
+
+GridProgressCallback = Callable[[GridSearchProgress], None]
+_T = TypeVar("_T")
+
+
+def _track_grid_progress(
+    items: Sequence[_T], stage: str, progress: GridProgressCallback | None
+) -> Iterator[_T]:
+    if progress is None or not items:
+        yield from items
+        return
+    total = len(items)
+    stride = max(1, math.ceil(total / 200))
+    for completed, item in enumerate(items):
+        if completed % stride == 0:
+            progress(GridSearchProgress(stage, completed, total))
+        yield item
+    progress(GridSearchProgress(stage, total, total))
 
 
 class InversionEngine:
@@ -60,7 +87,10 @@ class InversionEngine:
         {"Rayleigh_z", "Love_t", "Regional_z", "Regional_r", "Regional_t"}
     )
 
-    def run(self, req: InversionRequest) -> InversionResult:
+    def run(
+        self, req: InversionRequest, *, progress: GridProgressCallback | None = None
+    ) -> InversionResult:
+        """Run the inversion and optionally report grid search progress."""
         if req.method == "bayesian_mcmc":
             # Older configurations could select MCMC even though it never had a solver.
             return InversionResult(
@@ -78,7 +108,7 @@ class InversionEngine:
 
         try:
             staging_dir.mkdir(parents=True, exist_ok=False)
-            staged_result = self._run_in_directory(req, staging_dir)
+            staged_result = self._run_in_directory(req, staging_dir, progress=progress)
         except Exception as exc:
             failed_dir = self._retain_failed_stage(staging_dir, inversion_dir)
             return InversionResult(
@@ -132,10 +162,14 @@ class InversionEngine:
         self,
         req: InversionRequest,
         inversion_dir: Path,
+        *,
+        progress: GridProgressCallback | None = None,
     ) -> InversionResult:
         """Run one inversion in an isolated, disposable staging directory."""
         self._write_config(req, inversion_dir)
 
+        if req.method == "grid_search" and progress is not None:
+            progress(GridSearchProgress("Preparing data windows"))
         window_summary = self._window_waveforms(req, inversion_dir)
         if not window_summary.startswith("Windowing complete"):
             result = InversionResult(
@@ -149,11 +183,13 @@ class InversionEngine:
         if req.method == "grid_search":
             try:
                 if self._bool_opt(req, "grid_search_depth", False):
-                    depth_result = self._run_instaseis_depth_grid_search(req, inversion_dir)
+                    depth_result = self._run_instaseis_depth_grid_search(
+                        req, inversion_dir, progress=progress
+                    )
                     grid_result = depth_result["best_grid_search"]
                 else:
                     depth_result = None
-                    grid_result = self._run_instaseis_grid_search(req, inversion_dir)
+                    grid_result = self._run_instaseis_grid_search(req, inversion_dir, progress=progress)
             except GridSearchError as exc:
                 result = InversionResult(
                     status="error",
@@ -191,6 +227,8 @@ class InversionEngine:
             details = {"windowing": window_summary, "grid_search": grid_result}
             if depth_result is not None:
                 details["grid_search_depth"] = depth_result
+            if progress is not None:
+                progress(GridSearchProgress("Saving inversion results"))
             self._write_result(result, inversion_dir, details)
             return result
 
@@ -1687,7 +1725,13 @@ class InversionEngine:
             "clvd_percent": 100.0 * clvd_fraction,
         }
 
-    def _run_instaseis_depth_grid_search(self, req: InversionRequest, inversion_dir: Path) -> dict[str, Any]:
+    def _run_instaseis_depth_grid_search(
+        self,
+        req: InversionRequest,
+        inversion_dir: Path,
+        *,
+        progress: GridProgressCallback | None = None,
+    ) -> dict[str, Any]:
         """Evaluate the same double-couple grid independently at several depths."""
         minimum = self._positive_float_opt(req, "grid_depth_min_km", 3.0)
         maximum = self._positive_float_opt(req, "grid_depth_max_km", 30.0)
@@ -1699,16 +1743,25 @@ class InversionEngine:
             window_index = json.loads((inversion_dir / "window_index.json").read_text(encoding="utf-8"))
         except Exception as exc:
             raise GridSearchError(f"Could not prepare depth search: {exc}") from exc
+        if progress is not None:
+            progress(GridSearchProgress("Opening Green’s-function solver"))
         forward_solver = self._open_forward_solver(req)
         depth_results: list[dict[str, Any]] = []
         full_results: list[dict[str, Any]] = []
-        for depth_km in depths:
+
+        def report_depth_progress(update: GridSearchProgress) -> None:
+            if progress is not None:
+                progress(replace(update, stage=f"{depth_label} · {update.stage}"))
+
+        for depth_number, depth_km in enumerate(depths, start=1):
+            depth_label = f"Depth {depth_number}/{len(depths)} ({depth_km:g} km)"
             depth_req = replace(req, event=replace(req.event, depth_km=float(depth_km)))
             result = self._run_instaseis_grid_search(
                 depth_req,
                 inversion_dir,
                 database=forward_solver,
                 window_index=window_index,
+                progress=report_depth_progress if progress is not None else None,
             )
             best = result["best_solution"]
             depth_results.append(
@@ -1743,6 +1796,7 @@ class InversionEngine:
         *,
         database=None,
         window_index: dict[str, Any] | None = None,
+        progress: GridProgressCallback | None = None,
     ) -> dict[str, Any]:
         try:
             import numpy as np
@@ -1751,6 +1805,8 @@ class InversionEngine:
         except Exception as exc:
             raise GridSearchError(f"NumPy, SciPy, and ObsPy are required ({exc}).") from exc
 
+        if progress is not None:
+            progress(GridSearchProgress("Preparing Green’s functions"))
         forward_solver = self._open_forward_solver(req, database)
 
         if window_index is None:
@@ -1821,7 +1877,8 @@ class InversionEngine:
         weighting_details: list[dict[str, Any]] = []
         spectral_records: list[dict[str, Any]] = []
 
-        for station, entry in sorted(index.items()):
+        stations = sorted(index.items())
+        for station, entry in _track_grid_progress(stations, "Preparing stations", progress):
             meta = entry.get("meta", {}) if isinstance(entry, dict) else {}
             try:
                 distance_deg = float(meta["distance_deg"])
@@ -2133,6 +2190,8 @@ class InversionEngine:
         rake_step = self._bounded_step(req, "grid_rake_step_deg", 30.0, 1.0, 360.0)
         top_n = max(1, min(100, int(round(self._float_opt(req, "grid_top_n", 10.0)))))
 
+        if progress is not None:
+            progress(GridSearchProgress("Building mechanism grid"))
         grid_points: list[tuple[float, float, float]] = []
         for strike in self._grid_values(0.0, 360.0, strike_step, endpoint=False):
             for dip in self._grid_values(0.0, 90.0, dip_step, endpoint=True):
@@ -2164,6 +2223,7 @@ class InversionEngine:
         )
         fixed_alignment_active = bool(fixed_alignment_details)
         alignment_active = candidate_alignment_active or fixed_alignment_active
+        mechanisms = _track_grid_progress(grid_points, "Evaluating mechanisms", progress)
         if misfit_mode != "waveform":
             if not spectral_records:
                 raise GridSearchError(
@@ -2185,6 +2245,7 @@ class InversionEngine:
                     np,
                     shared_station_records=shared_station_alignment_records,
                     shared_residual_penalty=residual_shift_penalty,
+                    progress=progress,
                 )
             else:
                 waveform_normals = np.broadcast_to(
@@ -2217,9 +2278,11 @@ class InversionEngine:
                 spectral_denominator,
                 spectral_energy,
                 spectral_sample_count,
-            ) = self._spectral_amplitude_terms(coefficients, spectral_records, np)
+            ) = self._spectral_amplitude_terms(
+                coefficients, spectral_records, np, progress=progress
+            )
 
-            for idx, (strike, dip, rake) in enumerate(grid_points):
+            for idx, (strike, dip, rake) in enumerate(mechanisms):
                 waveform_energy = float(waveform_energies[idx])
                 waveform_q = float(waveform_denominator[idx])
                 waveform_p = float(waveform_numerator[idx])
@@ -2323,8 +2386,9 @@ class InversionEngine:
                 np,
                 shared_station_records=shared_station_alignment_records,
                 shared_residual_penalty=residual_shift_penalty,
+                progress=progress,
             )
-            for idx, (strike, dip, rake) in enumerate(grid_points):
+            for idx, (strike, dip, rake) in enumerate(mechanisms):
                 scalar_moment = float(scalar_moments[idx])
                 sse = float(sses[idx])
                 energy = float(energies[idx])
@@ -2349,9 +2413,8 @@ class InversionEngine:
                         }
                     )
         else:
-            for idx, ((strike, dip, rake), coefficient) in enumerate(
-                zip(grid_points, coefficients)
-            ):
+            for idx, (strike, dip, rake) in enumerate(mechanisms):
+                coefficient = coefficients[idx]
                 denominator = float(coefficient @ normal_matrix @ coefficient)
                 if denominator <= 0.0 or not math.isfinite(denominator):
                     continue
@@ -2388,6 +2451,8 @@ class InversionEngine:
 
         if not candidates:
             raise GridSearchError("No finite strike/dip/rake candidates were evaluated.")
+        if progress is not None:
+            progress(GridSearchProgress("Ranking mechanisms"))
         evaluated_candidate_count = len(candidates)
         candidates, polarity_constraints = self._constrain_grid_polarities(req, candidates)
         candidates.sort(
@@ -3189,6 +3254,7 @@ class InversionEngine:
         *,
         shared_station_records: list[dict[str, Any]] | None = None,
         shared_residual_penalty: float = 0.0,
+        progress: GridProgressCallback | None = None,
     ):
         """Evaluate independent and station-shared candidate waveform shifts."""
         normal, projection, energy, counts = self._surface_aligned_quadratic_terms(
@@ -3201,6 +3267,7 @@ class InversionEngine:
             np,
             shared_station_records=shared_station_records,
             shared_residual_penalty=shared_residual_penalty,
+            progress=progress,
         )
         candidate_count = len(coefficients)
         numerator = np.einsum("ci,ci->c", coefficients, projection, optimize=True)
@@ -3224,6 +3291,7 @@ class InversionEngine:
         *,
         shared_station_records: list[dict[str, Any]] | None = None,
         shared_residual_penalty: float = 0.0,
+        progress: GridProgressCallback | None = None,
     ):
         """Return the waveform normal equations after candidate-specific shifts."""
         candidate_count = len(coefficients)
@@ -3232,7 +3300,7 @@ class InversionEngine:
         energy = np.full(candidate_count, base_energy, dtype=float)
         counts = np.full(candidate_count, base_count, dtype=int)
 
-        for record in alignment_records:
+        for record in _track_grid_progress(alignment_records, "Searching window shifts", progress):
             terms = record["terms"]
             selected, _correlation = self._select_alignment_terms(coefficients, terms, np)
             normal += terms["normal_matrices"][selected]
@@ -3240,7 +3308,9 @@ class InversionEngine:
             energy += terms["data_energies"][selected]
             counts += terms["sample_counts"][selected]
 
-        for station_record in shared_station_records or []:
+        for station_record in _track_grid_progress(
+            shared_station_records or [], "Searching station shifts", progress
+        ):
             penalty = float(
                 station_record.get(
                     "residual_penalty",
@@ -3333,7 +3403,9 @@ class InversionEngine:
             "sample_count": int(len(observed_amplitude)),
         }
 
-    def _spectral_amplitude_terms(self, coefficients, records, np):
+    def _spectral_amplitude_terms(
+        self, coefficients, records, np, *, progress: GridProgressCallback | None = None
+    ):
         """Profile amplitude-spectrum normal terms for each DC candidate."""
         candidate_count = len(coefficients)
         numerator = np.zeros(candidate_count, dtype=float)
@@ -3343,7 +3415,7 @@ class InversionEngine:
         # Small batches avoid forming an unnecessarily large
         # frequency-by-candidate array for a fine SDR grid.
         chunk_size = 256
-        for record in records:
+        for record in _track_grid_progress(records, "Comparing amplitude spectra", progress):
             design = record["design_spectrum"]
             observed = record["observed_amplitude"]
             energy += float(record["data_energy"])
